@@ -1,0 +1,292 @@
+#!/bin/bash
+# The followapp server on a cloud VM, from the build machine (docs/cloud.md);
+# the Makefile's cloud-* targets call this.
+#
+#   cloud.sh bootstrap   Caddy, uv, the followapp user and its directories on the VM
+#   cloud.sh deploy      the server code, /etc/followapp.env, the systemd unit and the
+#                        Caddyfile; restart and wait for /health
+#   cloud.sh test        cloud_test.py, the network test, on GitHub Actions against the
+#                        public address (.github/workflows/cloud-test.yml)
+#   cloud.sh test-here   the same from this machine (through its proxy)
+#   cloud.sh admin       the admin console on this machine, on the deployed server
+#   cloud.sh status      what runs, memory and disk
+#   cloud.sh logs        the server's journal, followed
+#
+# CLOUD_DOMAIN is the server's names, comma-separated (Caddy gets a
+# certificate for each), CLOUD_TEST_DOMAIN the one the test uses.
+# CLOUD_HOST is user@address or an ssh config Host; unset, the VM
+# deploy/cloud/infra.py made for CLOUD_ENV (make cloud-up), reached through
+# TAT (CLOUD_TRANSPORT=tat, tat.py: the VM's agent runs the commands, an
+# HTTPS API call from here) or SSH (CLOUD_TRANSPORT=ssh). CLOUD_DOMAIN is
+# the server's name, with a Let's Encrypt certificate through Caddy; empty,
+# the VM's address with Caddy's own CA, which the test then trusts. Secrets
+# never go on a command line: they reach the VM through the connection's
+# stdin. deploy/cloud/local/ (not in git) keeps server-<env>.env (made once:
+# FOLLOWAPP_SECRET and the admin token, keep them for a restore; add the
+# owner's settings there), server-cloud.env (infra.py storage up),
+# server-mail.env (mail up), server-sms.env (sms up) and jpush.env (the JPush
+# AppKey and Master Secret, from the JPush console). A test deployment
+# logs the verification codes (cloud_test.py reads them there);
+# CLOUD_SEND_CODES=1 mails and texts them instead, for a test with real
+# phones (the network test then cannot read them).
+# shellcheck disable=SC2016
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+LOCAL=${CLOUD_LOCAL:-$here/local}
+ENV_NAME=${CLOUD_ENV:-test}
+UV_VERSION=${UV_VERSION:-0.13.12}
+if [ -z "${CLOUD_HOST:-}" ] && [ -f "$LOCAL/infra-$ENV_NAME.json" ]; then
+	eval "$(python3 "$here/infra.py" --env "$ENV_NAME" env)"
+fi
+HOST=${CLOUD_HOST:-}
+TRANSPORT=${CLOUD_TRANSPORT:-ssh}
+
+die() { echo "cloud: $*" >&2; exit 1; }
+say() { printf '== %s\n' "$*"; }
+[ -n "$HOST" ] || die "CLOUD_HOST is not set (user@address or an ssh config Host), and no VM from make cloud-up"
+[ "$TRANSPORT" != tat ] || [ -n "${CLOUD_INSTANCE:-}" ] || die "CLOUD_TRANSPORT=tat needs CLOUD_INSTANCE and CLOUD_REGION"
+
+# remote_in SCRIPT [ARG...]: SCRIPT runs as root on the VM (bash -c), the
+# ARGs are its $1...; stdin and stdout are passed through. remote: the same
+# with no stdin.
+remote_in() {
+	local script="set -euo pipefail; $1" args=""
+	shift
+	if [ "$TRANSPORT" = tat ]; then
+		python3 "$here/tat.py" "$CLOUD_INSTANCE" "$CLOUD_REGION" "$script" "$@"
+		return
+	fi
+	[ $# -gt 0 ] && args=$(printf '%q ' "$@")
+	# shellcheck disable=SC2086,SC2029
+	ssh ${CLOUD_SSH_OPTS:-} "$HOST" "sudo -n bash -c $(printf %q "$script") bash $args"
+}
+remote() { remote_in "$@" < /dev/null; }
+
+# remote_command: what runs one command string on the VM (cloud_test.py).
+remote_command() {
+	if [ "$TRANSPORT" = tat ]; then
+		printf 'python3 %q %q %q' "$here/tat.py" "$CLOUD_INSTANCE" "$CLOUD_REGION"
+	else
+		printf 'ssh %s %q' "${CLOUD_SSH_OPTS:-}" "$HOST"
+	fi
+}
+
+server_env() {
+	local f=$LOCAL/server-$ENV_NAME.env
+	if [ ! -f "$f" ]; then
+		mkdir -p "$LOCAL" && chmod 700 "$LOCAL"
+		say "$f (new secrets; keep them, a restore needs the same FOLLOWAPP_SECRET)"
+		(umask 077 && {
+			echo "# make cloud-deploy wrote this for CLOUD_ENV=$ENV_NAME; add the owner's settings here"
+			echo "FOLLOWAPP_SECRET=$(openssl rand -hex 32)"
+			echo "FOLLOWAPP_DATA_KEY=$(openssl rand -base64 32)"
+			echo "FOLLOWAPP_ADMIN_TOKEN=$(openssl rand -hex 24)"
+			if [ "$ENV_NAME" != prod ]; then
+				echo "# test deployments: codes go to the log (cloud_test.py reads them), backups every 30 s"
+				echo "FOLLOWAPP_LOG_CODES=1"
+				echo "FOLLOWAPP_BACKUP_INTERVAL_SECONDS=30"
+			fi
+		} > "$f")
+	fi
+	if ! grep -q '^FOLLOWAPP_DATA_KEY=' "$f"; then
+		say "$f: a new FOLLOWAPP_DATA_KEY (it encrypts the members' contact details; keep it)" >&2
+		(umask 077 && echo "FOLLOWAPP_DATA_KEY=$(openssl rand -base64 32)" >> "$f")
+	fi
+	# the web app's Web Push key: browsers subscribe to it, so it never changes
+	if ! grep -q '^FOLLOWAPP_VAPID_KEY=' "$f"; then
+		say "$f: a new FOLLOWAPP_VAPID_KEY (Web Push; keep it)" >&2
+		(umask 077 && {
+			echo "FOLLOWAPP_VAPID_KEY=$(openssl ecparam -name prime256v1 -genkey -noout -outform DER | base64 -w0)"
+			echo "FOLLOWAPP_VAPID_SUBJECT=https://${CLOUD_DOMAIN%%,*}"
+		} >> "$f")
+	fi
+	echo "FOLLOWAPP_DB=/var/lib/followapp/followapp.db"
+	echo "FOLLOWAPP_SNAPSHOT_DIR=/var/lib/followapp/snapshots"
+	cat "$f"
+	[ ! -f "$LOCAL/server-cloud.env" ] || cat "$LOCAL/server-cloud.env"
+	[ ! -f "$LOCAL/server-mail.env" ] || cat "$LOCAL/server-mail.env"
+	[ ! -f "$LOCAL/server-sms.env" ] || cat "$LOCAL/server-sms.env"
+	[ ! -f "$LOCAL/jpush.env" ] || cat "$LOCAL/jpush.env"
+	[ "${CLOUD_SEND_CODES:-0}" != 1 ] || echo "FOLLOWAPP_LOG_CODES=0"
+}
+
+env_value() { server_env | sed -n "s/^$1=//p" | tail -n 1; }
+
+# shellcheck disable=SC2086
+address() {
+	if [ -n "${CLOUD_ADDRESS:-}" ]; then
+		echo "$CLOUD_ADDRESS"
+	else
+		ssh -G ${CLOUD_SSH_OPTS:-} "$HOST" | awk '$1 == "hostname" {print $2}'
+	fi
+}
+
+caddyfile() {
+	local site
+	if [ -n "${CLOUD_DOMAIN:-}" ]; then
+		site=$CLOUD_DOMAIN
+	else
+		site="https://$(address)"
+	fi
+	[ -z "${CLOUD_EMAIL:-}" ] || printf '{\n\temail %s\n}\n\n' "$CLOUD_EMAIL"
+	printf '%s {\n' "$site"
+	[ -n "${CLOUD_DOMAIN:-}" ] || printf '\ttls internal\n'
+	cat <<'EOF'
+	# the largest request is a restore of a snapshot (kilobytes today)
+	request_body {
+		max_size 10MB
+	}
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+	@api path /api/* /admin/* /ws /health
+	handle @api {
+		reverse_proxy 127.0.0.1:8800
+	}
+	# the web app (make web): its own files only, the API on the same origin; the
+	# bundles carry their hash in the name, everything else is checked every time
+	handle /_expo/* {
+		root * /opt/followapp/web
+		header Cache-Control "public, max-age=31536000, immutable"
+		file_server
+	}
+	handle {
+		root * /opt/followapp/web
+		header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' wss:; worker-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+		header Cache-Control "no-cache"
+		header /manifest.webmanifest Content-Type "application/manifest+json"
+		try_files {path} /index.html
+		file_server
+	}
+}
+EOF
+}
+
+bootstrap() {
+	say "packages, the followapp user, directories"
+	remote 'export DEBIAN_FRONTEND=noninteractive
+apt-get update -q >/dev/null
+apt-get install -yq caddy curl ca-certificates >/dev/null
+id followapp >/dev/null 2>&1 || useradd --system --home-dir /var/lib/followapp --shell /usr/sbin/nologin followapp
+install -d -o followapp -g followapp -m 700 /var/lib/followapp /var/lib/followapp/snapshots
+install -d -m 755 /opt/followapp /opt/followapp/web'
+	if remote '[ "$(uv --version 2>/dev/null | cut -d" " -f2)" = "$1" ]' "$UV_VERSION"; then
+		echo "uv $UV_VERSION: there"
+	elif remote 'base=https://github.com/astral-sh/uv/releases/download/$1/uv-x86_64-unknown-linux-gnu.tar.gz
+cd "$(mktemp -d)" && curl -fsSL --max-time 120 -o uv.tgz "$base" && curl -fsSL --max-time 30 -o uv.sha256 "$base.sha256" &&
+[ "$(sha256sum < uv.tgz | cut -d" " -f1)" = "$(cut -d" " -f1 uv.sha256)" ] &&
+tar -xzf uv.tgz --strip-components=1 -C /usr/local/bin uv-x86_64-unknown-linux-gnu/uv' "$UV_VERSION"; then
+		echo "uv $UV_VERSION: from GitHub"
+	else
+		say "uv from this machine (GitHub not reachable from the VM)"
+		[ "$(uv --version | cut -d' ' -f2)" = "$UV_VERSION" ] || die "local uv is not $UV_VERSION"
+		gzip -c "$(command -v uv)" | remote_in 'gunzip -c > /usr/local/bin/uv.part && chmod 755 /usr/local/bin/uv.part && mv /usr/local/bin/uv.part /usr/local/bin/uv'
+	fi
+}
+
+deploy() {
+	remote 'command -v uv >/dev/null && command -v caddy >/dev/null' || die "no uv or caddy on $HOST (make cloud-bootstrap)"
+	local files=(followapp pyproject.toml uv.lock) lock
+	lock=$(sha256sum < "$repo/uv.lock" | cut -d' ' -f1)
+	if [ "$(remote 'sha256sum < /opt/followapp/uv.lock 2>/dev/null | cut -d" " -f1 || true')" = "$lock" ]; then
+		files=(followapp pyproject.toml)
+	fi
+	say "code ($(git -C "$repo" rev-parse --short HEAD)$(git -C "$repo" diff --quiet HEAD -- followapp pyproject.toml uv.lock || echo ', with local changes'); ${files[*]})"
+	git -C "$repo" ls-files -z -- "${files[@]}" | tar -C "$repo" --null -T - -cJf - |
+		remote_in 'cd /opt/followapp && rm -rf followapp && tar -xJf - && UV_PYTHON_DOWNLOADS=never uv sync --frozen --no-progress -q'
+	if [ -d "$repo/mobile/dist-web" ]; then
+		say "web app (mobile/dist-web)"
+		tar -C "$repo/mobile/dist-web" -czf - . |
+			remote_in 'rm -rf /opt/followapp/web.new && install -d -m 755 /opt/followapp/web.new &&
+tar -xzf - -C /opt/followapp/web.new && chmod -R a+rX /opt/followapp/web.new &&
+rm -rf /opt/followapp/web.old && { [ ! -d /opt/followapp/web ] || mv /opt/followapp/web /opt/followapp/web.old; } &&
+mv /opt/followapp/web.new /opt/followapp/web && rm -rf /opt/followapp/web.old'
+	fi
+	say "/etc/followapp.env, systemd unit, Caddyfile"
+	{
+		server_env | sed 's/^/E /'
+		sed 's/^/U /' "$repo/deploy/followapp.service"
+		caddyfile | sed 's/^/C /'
+	} | remote_in 'umask 077; : > /etc/followapp.env.part; : > /etc/systemd/system/followapp.service.part; : > /etc/caddy/Caddyfile.part
+while IFS= read -r line; do
+	case ${line:0:2} in
+	"E ") printf "%s\n" "${line:2}" >> /etc/followapp.env.part ;;
+	"U ") printf "%s\n" "${line:2}" >> /etc/systemd/system/followapp.service.part ;;
+	"C ") printf "%s\n" "${line:2}" >> /etc/caddy/Caddyfile.part ;;
+	esac
+done
+chmod 644 /etc/systemd/system/followapp.service.part /etc/caddy/Caddyfile.part
+caddy validate --config /etc/caddy/Caddyfile.part --adapter caddyfile >/dev/null 2>&1
+mv /etc/followapp.env.part /etc/followapp.env
+mv /etc/systemd/system/followapp.service.part /etc/systemd/system/followapp.service
+mv /etc/caddy/Caddyfile.part /etc/caddy/Caddyfile'
+	remote 'systemctl daemon-reload && systemctl enable --now followapp >/dev/null 2>&1 && systemctl restart followapp && systemctl reload-or-restart caddy
+for _ in $(seq 30); do curl -fsS http://127.0.0.1:8800/health && exit 0; sleep 1; done
+journalctl -u followapp -n 30 --no-pager >&2; exit 1'
+	echo
+}
+
+cloud_test() {
+	local url ca="" backup=""
+	if [ -n "${CLOUD_DOMAIN:-}" ]; then
+		url=https://${CLOUD_TEST_DOMAIN:-${CLOUD_DOMAIN%%,*}}
+	else
+		url=https://$(address)
+		ca=$(mktemp)
+		trap 'rm -f "$ca"' EXIT
+		remote 'cat /var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt' > "$ca"
+	fi
+	if [ -f "$LOCAL/server-cloud.env" ] && [ -f "$LOCAL/followapp-ops.key" ]; then
+		backup="$(env_value FOLLOWAPP_BACKUP_BUCKET),$(env_value FOLLOWAPP_BACKUP_REGION),$LOCAL/followapp-ops.key,$LOCAL/backup.key"
+	fi
+	say "network test against $url"
+	(cd "$repo" && CLOUD_TEST_URL=$url CLOUD_TEST_ADMIN=$(env_value FOLLOWAPP_ADMIN_TOKEN) CLOUD_TEST_CA=$ca \
+		CLOUD_TEST_REMOTE=$(remote_command) CLOUD_TEST_BACKUP=$backup uv run --no-progress python deploy/cloud/cloud_test.py)
+}
+
+# The network test from GitHub's machines: the admin token goes to the repository's
+# CLOUD_TEST_ADMIN_TOKEN secret (from stdin), the run is dispatched and followed.
+github_test() {
+	local url started run="" status=0
+	[ -n "${CLOUD_DOMAIN:-}" ] || die "the network test on GitHub needs the server's domain (CLOUD_DOMAIN)"
+	url=https://${CLOUD_TEST_DOMAIN:-${CLOUD_DOMAIN%%,*}}
+	cd "$repo"
+	env_value FOLLOWAPP_ADMIN_TOKEN | gh secret set CLOUD_TEST_ADMIN_TOKEN
+	started=$(date -u -d '-1 minute' +%Y-%m-%dT%H:%M:%SZ)
+	gh workflow run cloud-test.yml -f url="$url"
+	for _ in $(seq 30); do
+		run=$(gh run list --workflow cloud-test.yml --event workflow_dispatch --limit 5 \
+			--json databaseId,createdAt --jq "map(select(.createdAt >= \"$started\"))[0].databaseId // empty")
+		[ -n "$run" ] && break
+		sleep 2
+	done
+	[ -n "$run" ] || die "the dispatched run of cloud-test.yml did not show up"
+	say "network test on GitHub Actions against $url: $(gh run view "$run" --json url --jq .url)"
+	gh run watch "$run" --exit-status --interval 10 >/dev/null || status=$?
+	gh run view "$run" --log | grep -E 'ok  |CLOUD-TEST' | cut -f3- | cut -d' ' -f2-
+	return "$status"
+}
+
+admin_console() {
+	[ -n "${CLOUD_DOMAIN:-}" ] || die "the admin console needs the server's domain (CLOUD_DOMAIN)"
+	cd "$repo"
+	FOLLOWAPP_SERVER_URL=https://${CLOUD_DOMAIN%%,*} FOLLOWAPP_ADMIN_TOKEN=$(env_value FOLLOWAPP_ADMIN_TOKEN) \
+		FOLLOWAPP_BACKUP_DIR=$LOCAL/admin-backup-$CLOUD_ENV exec uv run --no-progress followapp-admin web
+}
+
+case ${1:-} in
+bootstrap) bootstrap ;;
+deploy) deploy ;;
+test) github_test ;;
+test-here) cloud_test ;;
+admin) admin_console ;;
+status) remote 'systemctl --no-pager status followapp caddy | head -n 30; echo; curl -fsS http://127.0.0.1:8800/health; echo; free -m; df -h / | tail -n 1' ;;
+logs) remote 'journalctl -u followapp -f' ;;
+*) die "usage: cloud.sh bootstrap|deploy|test|test-here|admin|status|logs" ;;
+esac
