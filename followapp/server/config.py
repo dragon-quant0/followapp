@@ -1,0 +1,169 @@
+"""Server settings, read from environment variables (never from the repo)."""
+
+import base64
+import binascii
+import os
+from dataclasses import dataclass
+from typing import Optional
+
+
+def _flag(env, name, default):
+    return env.get(name, "1" if default else "0") == "1"
+
+
+@dataclass(frozen=True)
+class Settings:
+    db_path: str = "followapp.db"
+    # HMAC key for user tokens and verification codes; keep it when restoring
+    # to a new server so issued tokens stay valid.
+    secret: str = ""
+    admin_token: str = ""
+    token_ttl_days: int = 30
+    timezone: str = "Asia/Shanghai"
+    snapshot_dir: Optional[str] = None
+    jpush_app_key: str = ""
+    jpush_master_secret: str = ""
+    jpush_apns_production: bool = False
+    # how long JPush keeps a trade / exit notification for a phone that is off;
+    # older ones are dropped and the app shows them from the server on open
+    push_ttl_trade_seconds: int = 6 * 3600
+    quotes_enabled: bool = True
+    quote_ttl_seconds: float = 10.0
+    login_max_failures: int = 5
+    login_lock_minutes: int = 15
+    # registration in the app: a trial of trial_days, then the trader (contact) sells a tier
+    registration: bool = True
+    trial_days: int = 30
+    contact: str = ""
+    # writes verification codes to the log instead of sending them: test deployments only
+    log_codes: bool = False
+    code_ttl_minutes: int = 10
+    code_resend_seconds: int = 60
+    code_daily_limit: int = 10
+    code_ip_hourly_limit: int = 30
+    register_ip_daily_limit: int = 20
+    # a CAM sub-user that may only send mail / SMS and write backups
+    tencent_secret_id: str = ""
+    tencent_secret_key: str = ""
+    ses_region: str = "ap-hongkong"
+    ses_from: str = ""
+    ses_template_register: str = ""
+    ses_template_reset: str = ""
+    # empty: login codes use the registration template
+    ses_template_login: str = ""
+    sms_region: str = "ap-guangzhou"
+    sms_app_id: str = ""
+    sms_sign: str = ""
+    sms_template_register: str = ""
+    sms_template_reset: str = ""
+    sms_template_login: str = ""
+    # SMS through Aliyun 号码认证服务 (短信认证): a RAM sub-user that may only send,
+    # one of Aliyun's own signatures and its templates 100001 (login / registration)
+    # and 100003 (password reset)
+    aliyun_access_key_id: str = ""
+    aliyun_access_key_secret: str = ""
+    aliyun_sms_sign: str = ""
+    aliyun_sms_template_register: str = "100001"
+    aliyun_sms_template_reset: str = "100003"
+    aliyun_sms_template_login: str = "100001"
+    # encrypted snapshots in a private COS bucket (versioned; the server's key may only add)
+    backup_bucket: str = ""
+    backup_region: str = ""
+    backup_key: str = ""
+    backup_interval_seconds: int = 300
+
+    @property
+    def backup_key_bytes(self):
+        return base64.b64decode(self.backup_key) if self.backup_key else b""
+
+    @classmethod
+    def from_env(cls):
+        env = os.environ
+        return cls(
+            db_path=env.get("FOLLOWAPP_DB", cls.db_path),
+            secret=env.get("FOLLOWAPP_SECRET", ""),
+            admin_token=env.get("FOLLOWAPP_ADMIN_TOKEN", ""),
+            token_ttl_days=int(env.get("FOLLOWAPP_TOKEN_TTL_DAYS", cls.token_ttl_days)),
+            timezone=env.get("FOLLOWAPP_TIMEZONE", cls.timezone),
+            snapshot_dir=env.get("FOLLOWAPP_SNAPSHOT_DIR") or None,
+            jpush_app_key=env.get("JPUSH_APP_KEY", ""),
+            jpush_master_secret=env.get("JPUSH_MASTER_SECRET", ""),
+            jpush_apns_production=_flag(env, "JPUSH_APNS_PRODUCTION", False),
+            push_ttl_trade_seconds=int(env.get("FOLLOWAPP_PUSH_TTL_TRADE_SECONDS",
+                                               cls.push_ttl_trade_seconds)),
+            quotes_enabled=_flag(env, "FOLLOWAPP_QUOTES", True),
+            quote_ttl_seconds=float(env.get("FOLLOWAPP_QUOTE_TTL_SECONDS", cls.quote_ttl_seconds)),
+            registration=_flag(env, "FOLLOWAPP_REGISTRATION", True),
+            trial_days=int(env.get("FOLLOWAPP_TRIAL_DAYS", cls.trial_days)),
+            contact=env.get("FOLLOWAPP_CONTACT", ""),
+            log_codes=_flag(env, "FOLLOWAPP_LOG_CODES", False),
+            code_ttl_minutes=int(env.get("FOLLOWAPP_CODE_TTL_MINUTES", cls.code_ttl_minutes)),
+            code_resend_seconds=int(env.get("FOLLOWAPP_CODE_RESEND_SECONDS",
+                                            cls.code_resend_seconds)),
+            code_daily_limit=int(env.get("FOLLOWAPP_CODE_DAILY_LIMIT", cls.code_daily_limit)),
+            code_ip_hourly_limit=int(env.get("FOLLOWAPP_CODE_IP_HOURLY_LIMIT",
+                                             cls.code_ip_hourly_limit)),
+            register_ip_daily_limit=int(env.get("FOLLOWAPP_REGISTER_IP_DAILY_LIMIT",
+                                                cls.register_ip_daily_limit)),
+            tencent_secret_id=env.get("TENCENT_SECRET_ID", ""),
+            tencent_secret_key=env.get("TENCENT_SECRET_KEY", ""),
+            ses_region=env.get("FOLLOWAPP_SES_REGION", cls.ses_region),
+            ses_from=env.get("FOLLOWAPP_SES_FROM", ""),
+            ses_template_register=env.get("FOLLOWAPP_SES_TEMPLATE_REGISTER", ""),
+            ses_template_reset=env.get("FOLLOWAPP_SES_TEMPLATE_RESET", ""),
+            ses_template_login=env.get("FOLLOWAPP_SES_TEMPLATE_LOGIN", ""),
+            sms_region=env.get("FOLLOWAPP_SMS_REGION", cls.sms_region),
+            sms_app_id=env.get("FOLLOWAPP_SMS_APP_ID", ""),
+            sms_sign=env.get("FOLLOWAPP_SMS_SIGN", ""),
+            sms_template_register=env.get("FOLLOWAPP_SMS_TEMPLATE_REGISTER", ""),
+            sms_template_reset=env.get("FOLLOWAPP_SMS_TEMPLATE_RESET", ""),
+            sms_template_login=env.get("FOLLOWAPP_SMS_TEMPLATE_LOGIN", ""),
+            aliyun_access_key_id=env.get("ALIYUN_ACCESS_KEY_ID", ""),
+            aliyun_access_key_secret=env.get("ALIYUN_ACCESS_KEY_SECRET", ""),
+            aliyun_sms_sign=env.get("FOLLOWAPP_ALIYUN_SMS_SIGN", ""),
+            aliyun_sms_template_register=env.get("FOLLOWAPP_ALIYUN_SMS_TEMPLATE_REGISTER",
+                                                 cls.aliyun_sms_template_register),
+            aliyun_sms_template_reset=env.get("FOLLOWAPP_ALIYUN_SMS_TEMPLATE_RESET",
+                                              cls.aliyun_sms_template_reset),
+            aliyun_sms_template_login=env.get("FOLLOWAPP_ALIYUN_SMS_TEMPLATE_LOGIN",
+                                              cls.aliyun_sms_template_login),
+            backup_bucket=env.get("FOLLOWAPP_BACKUP_BUCKET", ""),
+            backup_region=env.get("FOLLOWAPP_BACKUP_REGION", ""),
+            backup_key=env.get("FOLLOWAPP_BACKUP_KEY", ""),
+            backup_interval_seconds=int(env.get("FOLLOWAPP_BACKUP_INTERVAL_SECONDS",
+                                                cls.backup_interval_seconds)),
+        )
+
+    def validate(self):
+        if len(self.secret) < 32:
+            raise ValueError("FOLLOWAPP_SECRET must be at least 32 characters")
+        if self.admin_token and len(self.admin_token) < 24:
+            raise ValueError("FOLLOWAPP_ADMIN_TOKEN must be at least 24 characters")
+        if self.trial_days < 1:
+            raise ValueError("FOLLOWAPP_TRIAL_DAYS must be at least 1")
+        cloud = bool(self.tencent_secret_id and self.tencent_secret_key)
+        if self.ses_from and not (cloud and self.ses_template_register.isdigit()
+                                  and self.ses_template_reset.isdigit()):
+            raise ValueError("FOLLOWAPP_SES_FROM needs TENCENT_SECRET_ID / TENCENT_SECRET_KEY and "
+                             "the numeric template ids FOLLOWAPP_SES_TEMPLATE_REGISTER / _RESET")
+        if self.sms_app_id and not (cloud and self.sms_sign and self.sms_template_register
+                                    and self.sms_template_reset):
+            raise ValueError("FOLLOWAPP_SMS_APP_ID needs TENCENT_SECRET_ID / TENCENT_SECRET_KEY, "
+                             "FOLLOWAPP_SMS_SIGN and FOLLOWAPP_SMS_TEMPLATE_REGISTER / _RESET")
+        if self.aliyun_sms_sign:
+            if not (self.aliyun_access_key_id and self.aliyun_access_key_secret):
+                raise ValueError("FOLLOWAPP_ALIYUN_SMS_SIGN needs ALIYUN_ACCESS_KEY_ID / "
+                                 "ALIYUN_ACCESS_KEY_SECRET")
+            if self.sms_app_id:
+                raise ValueError("set FOLLOWAPP_SMS_APP_ID (Tencent) or FOLLOWAPP_ALIYUN_SMS_SIGN "
+                                 "(Aliyun), not both")
+        if self.backup_bucket:
+            if not (cloud and self.backup_region):
+                raise ValueError("FOLLOWAPP_BACKUP_BUCKET needs FOLLOWAPP_BACKUP_REGION and "
+                                 "TENCENT_SECRET_ID / TENCENT_SECRET_KEY")
+            try:
+                key = self.backup_key_bytes
+            except (binascii.Error, ValueError):
+                key = b""
+            if len(key) != 32:
+                raise ValueError("FOLLOWAPP_BACKUP_KEY must be 32 bytes in base64")

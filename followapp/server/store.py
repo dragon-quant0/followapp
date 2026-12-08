@@ -1,0 +1,640 @@
+"""SQLite storage.
+
+Every admin write increments the data revision in the same transaction.
+A snapshot (all tables but the verification codes) is the unit of backup
+and restore; app-written rows (device last-seen, acks, login audit) can be
+slightly newer than the last snapshot, which does not matter for a restore.
+"""
+
+import json
+import sqlite3
+import threading
+from contextlib import contextmanager
+from datetime import datetime, timezone
+
+SCHEMA_VERSION = 5
+# version -> statements that bring a database of that version to the next
+MIGRATIONS = {
+    4: ["ALTER TABLE devices ADD COLUMN login_key_hash TEXT NOT NULL DEFAULT ''"],
+}
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY,
+    phone TEXT UNIQUE,
+    email TEXT UNIQUE,
+    name TEXT NOT NULL DEFAULT '',
+    password_hash TEXT NOT NULL,
+    tier TEXT NOT NULL,
+    status TEXT NOT NULL,
+    paid_until TEXT,
+    address TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    referred_by INTEGER,
+    device_limit INTEGER NOT NULL DEFAULT 1,
+    onboarded_on TEXT,
+    registered_via TEXT NOT NULL DEFAULT 'admin',
+    token_version INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    CHECK (phone IS NOT NULL OR email IS NOT NULL)
+);
+CREATE TABLE IF NOT EXISTS devices (
+    user_id INTEGER NOT NULL,
+    device_id TEXT NOT NULL,
+    device_name TEXT NOT NULL DEFAULT '',
+    platform TEXT NOT NULL DEFAULT 'other',
+    registration_id TEXT NOT NULL DEFAULT '',
+    bound_at TEXT NOT NULL,
+    last_seen TEXT NOT NULL,
+    -- the app's login key on this device (fingerprint login), an HMAC; '' when off
+    login_key_hash TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (user_id, device_id)
+);
+CREATE TABLE IF NOT EXISTS trial_devices (
+    device_id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS payments (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    amount REAL NOT NULL DEFAULT 0,
+    months INTEGER,
+    paid_on TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS partners (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    user_id INTEGER,
+    commission_pct REAL NOT NULL DEFAULT 0,
+    contact TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS signals (
+    id INTEGER PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    action TEXT NOT NULL,
+    code TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    position_pct REAL NOT NULL DEFAULT 0,
+    price_ref REAL,
+    note TEXT NOT NULL DEFAULT '',
+    strategy TEXT NOT NULL DEFAULT '',
+    client_id TEXT UNIQUE,
+    retracted INTEGER NOT NULL DEFAULT 0,
+    retract_reason TEXT NOT NULL DEFAULT '',
+    expires_at TEXT,
+    batch_id TEXT,
+    converted_signal_id INTEGER,
+    entry_price REAL,
+    change_pct REAL,
+    held_days INTEGER,
+    entry_signal_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS signals_code ON signals (code, id);
+CREATE TABLE IF NOT EXISTS acks (
+    signal_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    acked_at TEXT NOT NULL,
+    PRIMARY KEY (signal_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS api_keys (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    user_id INTEGER,
+    key_hash TEXT NOT NULL UNIQUE,
+    prefix TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    last_used_at TEXT,
+    revoked_at TEXT
+);
+CREATE TABLE IF NOT EXISTS codes (
+    account TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    code_hash TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    sent_at TEXT NOT NULL,
+    day TEXT NOT NULL,
+    sent_today INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (account, purpose)
+);
+CREATE TABLE IF NOT EXISTS audit (
+    id INTEGER PRIMARY KEY,
+    at TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    user_id INTEGER,
+    action TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '{}',
+    ip TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS audit_user ON audit (user_id, id);
+"""
+
+SNAPSHOT_TABLES = ("users", "devices", "trial_devices", "payments", "partners", "signals",
+                   "api_keys", "audit")
+USER_FIELDS = {"phone", "email", "name", "password_hash", "tier", "status", "paid_until",
+               "address", "note", "referred_by", "device_limit", "onboarded_on"}
+PARTNER_FIELDS = {"name", "commission_pct", "contact", "note"}
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class Conflict(Exception):
+    pass
+
+
+class NotFound(Exception):
+    pass
+
+
+def _conflict(exc, fields):
+    text = str(exc)
+    for column in ("phone", "email"):
+        if "users.%s" % column in text:
+            return Conflict("%s %s already belongs to another member" % (column, fields.get(column)))
+    return Conflict(text)
+
+
+class Store:
+    def __init__(self, path):
+        self._conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        # One connection shared by the request threads; writes are tiny, so a
+        # lock is simpler than a pool.
+        self._lock = threading.RLock()
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            existing = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'").fetchone()
+            version = None
+            if existing:
+                row = self._conn.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()
+                version = int(row[0]) if row else None
+            if version is not None and version != SCHEMA_VERSION and version not in MIGRATIONS:
+                raise RuntimeError("database schema %s, code expects %s" % (version,
+                                                                           SCHEMA_VERSION))
+            self._conn.executescript(SCHEMA)
+            self._conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('revision', '0')")
+            self._conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('schema', ?)",
+                               (str(SCHEMA_VERSION),))
+            version = int(self._conn.execute(
+                "SELECT value FROM meta WHERE key = 'schema'").fetchone()[0])
+            while version in MIGRATIONS:
+                with self._write() as conn:
+                    for statement in MIGRATIONS[version]:
+                        conn.execute(statement)
+                    version += 1
+                    conn.execute("UPDATE meta SET value = ? WHERE key = 'schema'", (str(version),))
+
+    def close(self):
+        self._conn.close()
+
+    @contextmanager
+    def _write(self):
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def _query(self, sql, params=()):
+        with self._lock:
+            return [dict(row) for row in self._conn.execute(sql, params).fetchall()]
+
+    def _one(self, sql, params=()):
+        rows = self._query(sql, params)
+        return rows[0] if rows else None
+
+    @staticmethod
+    def _bump(conn):
+        conn.execute("UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'revision'")
+        return int(conn.execute("SELECT value FROM meta WHERE key = 'revision'").fetchone()[0])
+
+    @staticmethod
+    def _audit(conn, actor, user_id, action, detail=None, ip=""):
+        conn.execute("INSERT INTO audit (at, actor, user_id, action, detail, ip) "
+                     "VALUES (?, ?, ?, ?, ?, ?)",
+                     (utc_now(), actor, user_id, action,
+                      json.dumps(detail or {}, ensure_ascii=False, default=str), ip or ""))
+
+    def revision(self):
+        return int(self._one("SELECT value FROM meta WHERE key = 'revision'")["value"])
+
+    def audit(self, actor, user_id, action, detail=None, ip=""):
+        """App-side events (logins, device binding): recorded, no revision bump."""
+        with self._write() as conn:
+            self._audit(conn, actor, user_id, action, detail, ip)
+
+    def list_audit(self, user_id=None, limit=200):
+        if user_id is None:
+            rows = self._query("SELECT * FROM audit ORDER BY id DESC LIMIT ?", (limit,))
+        else:
+            rows = self._query("SELECT * FROM audit WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+                               (user_id, limit))
+        for row in rows:
+            row["detail"] = json.loads(row["detail"] or "{}")
+        return rows
+
+    # ---- users and payments ----
+    def create_user(self, fields, payment=None, ip="", actor="admin", trial_device=None):
+        """A member, with its first payment (admin) or the device that starts its trial
+        (registration in the app), in one transaction."""
+        now = utc_now()
+        try:
+            with self._write() as conn:
+                cursor = conn.execute(
+                    "INSERT INTO users (phone, email, name, password_hash, tier, status, "
+                    "paid_until, address, note, referred_by, device_limit, registered_via, "
+                    "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (fields.get("phone"), fields.get("email"), fields["name"],
+                     fields["password_hash"], fields["tier"], fields["status"],
+                     fields["paid_until"], fields.get("address", ""), fields.get("note", ""),
+                     fields.get("referred_by"), fields["device_limit"],
+                     fields.get("registered_via", "admin"), now, now))
+                user_id = cursor.lastrowid
+                if payment is not None:
+                    self._insert_payment(conn, user_id, payment)
+                if trial_device is not None:
+                    conn.execute("INSERT INTO trial_devices (device_id, user_id, at) "
+                                 "VALUES (?, ?, ?)", (trial_device, user_id, now))
+                self._audit(conn, actor, user_id, "user_created" if actor == "admin"
+                            else "user_registered",
+                            {"tier": fields["tier"], "paid_until": fields["paid_until"],
+                             "payment": payment, "trial_device": trial_device}, ip)
+                revision = self._bump(conn)
+        except sqlite3.IntegrityError as exc:
+            if "trial_devices" in str(exc):
+                raise Conflict("trial_used")
+            raise _conflict(exc, fields)
+        return self.get_user(user_id), revision
+
+    @staticmethod
+    def _insert_payment(conn, user_id, payment):
+        conn.execute("INSERT INTO payments (user_id, kind, amount, months, paid_on, note, "
+                     "created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                     (user_id, payment["kind"], payment["amount"], payment["months"],
+                      payment["paid_on"], payment.get("note", ""), utc_now()))
+
+    def update_user(self, user_id, fields, ip="", payment=None, action="user_updated",
+                    actor="admin"):
+        fields = {key: value for key, value in fields.items() if key in USER_FIELDS}
+        try:
+            with self._write() as conn:
+                if conn.execute("SELECT 1 FROM users WHERE id = ?", (user_id,)).fetchone() is None:
+                    raise NotFound("user %s" % user_id)
+                if fields:
+                    assignments = ", ".join("%s = ?" % key for key in fields)
+                    if "password_hash" in fields:
+                        assignments += ", token_version = token_version + 1"
+                    conn.execute("UPDATE users SET %s, updated_at = ? WHERE id = ?" % assignments,
+                                 list(fields.values()) + [utc_now(), user_id])
+                if payment is not None:
+                    self._insert_payment(conn, user_id, payment)
+                logged = {key: ("***" if key == "password_hash" else value)
+                          for key, value in fields.items()}
+                if payment is not None:
+                    logged["payment"] = payment
+                self._audit(conn, actor, user_id, action, logged, ip)
+                revision = self._bump(conn)
+        except sqlite3.IntegrityError as exc:
+            raise _conflict(exc, fields)
+        return self.get_user(user_id), revision
+
+    def get_user(self, user_id):
+        return self._one("SELECT * FROM users WHERE id = ?", (user_id,))
+
+    def get_user_by_account(self, kind, value):
+        """kind: phone or email (followapp.accounts.parse_account)."""
+        if kind not in ("phone", "email"):
+            raise ValueError(kind)
+        return self._one("SELECT * FROM users WHERE %s = ?" % kind, (value,))
+
+    def list_users(self):
+        return self._query("SELECT * FROM users ORDER BY id")
+
+    def list_payments(self, user_id=None):
+        if user_id is None:
+            return self._query("SELECT * FROM payments ORDER BY id")
+        return self._query("SELECT * FROM payments WHERE user_id = ? ORDER BY id", (user_id,))
+
+    # ---- devices ----
+    def devices(self, user_id):
+        return self._query("SELECT * FROM devices WHERE user_id = ? ORDER BY bound_at", (user_id,))
+
+    def bind_device(self, user_id, device_id, device_name, platform, limit, ip=""):
+        """Returns True when the device is (now) bound, False when the limit is reached.
+        limit 0: any number of devices."""
+        now = utc_now()
+        with self._write() as conn:
+            row = conn.execute("SELECT 1 FROM devices WHERE user_id = ? AND device_id = ?",
+                               (user_id, device_id)).fetchone()
+            if row is not None:
+                conn.execute("UPDATE devices SET last_seen = ?, device_name = ?, platform = ? "
+                             "WHERE user_id = ? AND device_id = ?",
+                             (now, device_name, platform, user_id, device_id))
+                return True
+            count = conn.execute("SELECT COUNT(*) FROM devices WHERE user_id = ?",
+                                 (user_id,)).fetchone()[0]
+            if limit and count >= limit:
+                self._audit(conn, "user", user_id, "login_rejected_device",
+                            {"device_id": device_id, "device_name": device_name}, ip)
+                return False
+            conn.execute("INSERT INTO devices (user_id, device_id, device_name, platform, "
+                         "bound_at, last_seen) VALUES (?, ?, ?, ?, ?, ?)",
+                         (user_id, device_id, device_name, platform, now, now))
+            self._audit(conn, "user", user_id, "device_bound",
+                        {"device_id": device_id, "device_name": device_name,
+                         "platform": platform}, ip)
+            return True
+
+    def device_bound(self, user_id, device_id):
+        return self._one("SELECT 1 AS ok FROM devices WHERE user_id = ? AND device_id = ?",
+                         (user_id, device_id)) is not None
+
+    def get_device(self, user_id, device_id):
+        return self._one("SELECT * FROM devices WHERE user_id = ? AND device_id = ?",
+                         (user_id, device_id))
+
+    def set_login_key(self, user_id, device_id, key_hash):
+        """Returns False when the device is not bound."""
+        with self._write() as conn:
+            changed = conn.execute("UPDATE devices SET login_key_hash = ? "
+                                   "WHERE user_id = ? AND device_id = ?",
+                                   (key_hash, user_id, device_id)).rowcount
+            if changed:
+                self._bump(conn)
+            return bool(changed)
+
+    def trial_used(self, device_id):
+        return self._one("SELECT 1 AS used FROM trial_devices WHERE device_id = ?",
+                         (device_id,)) is not None
+
+    def set_push_registration(self, user_id, device_id, registration_id):
+        with self._lock:
+            self._conn.execute("UPDATE devices SET registration_id = ?, last_seen = ? "
+                               "WHERE user_id = ? AND device_id = ?",
+                               (registration_id, utc_now(), user_id, device_id))
+
+    def unbind_device(self, user_id, device_id, ip=""):
+        with self._write() as conn:
+            if device_id is None:
+                removed = conn.execute("DELETE FROM devices WHERE user_id = ?", (user_id,)).rowcount
+            else:
+                removed = conn.execute("DELETE FROM devices WHERE user_id = ? AND device_id = ?",
+                                       (user_id, device_id)).rowcount
+            if not removed:
+                raise NotFound("no such device")
+            self._audit(conn, "admin", user_id, "device_unbound",
+                        {"device_id": device_id or "all", "removed": removed}, ip)
+            return self._bump(conn)
+
+    def trim_devices(self, user_id, limit, ip=""):
+        """Keeps the `limit` most recently used devices (limit 0: all); returns the ids of
+        the devices unbound."""
+        if not limit:
+            return []
+        with self._write() as conn:
+            extra = [row[0] for row in conn.execute(
+                "SELECT device_id FROM devices WHERE user_id = ? ORDER BY last_seen DESC, "
+                "rowid DESC LIMIT -1 OFFSET ?", (user_id, limit))]
+            if not extra:
+                return []
+            conn.executemany("DELETE FROM devices WHERE user_id = ? AND device_id = ?",
+                             [(user_id, device_id) for device_id in extra])
+            self._audit(conn, "admin", user_id, "devices_trimmed",
+                        {"limit": limit, "unbound": extra}, ip)
+            self._bump(conn)
+        return extra
+
+    # ---- verification codes (not in snapshots) ----
+    def get_code(self, account, purpose):
+        return self._one("SELECT * FROM codes WHERE account = ? AND purpose = ?",
+                         (account, purpose))
+
+    def put_code(self, account, purpose, code_hash, expires_at, sent_at, day, sent_today):
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO codes (account, purpose, code_hash, expires_at, attempts, sent_at, "
+                "day, sent_today) VALUES (?, ?, ?, ?, 0, ?, ?, ?) "
+                "ON CONFLICT (account, purpose) DO UPDATE SET code_hash = excluded.code_hash, "
+                "expires_at = excluded.expires_at, attempts = 0, sent_at = excluded.sent_at, "
+                "day = excluded.day, sent_today = excluded.sent_today",
+                (account, purpose, code_hash, expires_at, sent_at, day, sent_today))
+
+    def take_code(self, account, purpose, code_hash, now_iso, max_attempts):
+        """"ok" when the code matched and is now spent, "invalid" when a live code did not
+        match (the attempt is counted), "expired" when there is no live code."""
+        with self._write() as conn:
+            live = ("account = ? AND purpose = ? AND code_hash != '' AND expires_at > ? "
+                    "AND attempts < ?")
+            args = (account, purpose, now_iso, max_attempts)
+            if conn.execute("UPDATE codes SET code_hash = '', expires_at = '' WHERE " + live +
+                            " AND code_hash = ?", args + (code_hash,)).rowcount:
+                return "ok"
+            if conn.execute("UPDATE codes SET attempts = attempts + 1 WHERE " + live,
+                            args).rowcount:
+                return "invalid"
+            return "expired"
+
+    def spend_code(self, account, purpose):
+        """Invalidates the code but keeps the day's count of codes sent."""
+        with self._lock:
+            self._conn.execute("UPDATE codes SET code_hash = '', expires_at = '' "
+                               "WHERE account = ? AND purpose = ?", (account, purpose))
+
+    # ---- API keys ----
+    def create_api_key(self, fields, ip=""):
+        with self._write() as conn:
+            cursor = conn.execute(
+                "INSERT INTO api_keys (name, scope, user_id, key_hash, prefix, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (fields["name"], fields["scope"], fields.get("user_id"), fields["key_hash"],
+                 fields["prefix"], utc_now()))
+            key_id = cursor.lastrowid
+            self._audit(conn, "admin", fields.get("user_id"), "api_key_created",
+                        {"id": key_id, "name": fields["name"], "scope": fields["scope"],
+                         "prefix": fields["prefix"]}, ip)
+            revision = self._bump(conn)
+        return self.get_api_key(key_id), revision
+
+    def get_api_key(self, key_id):
+        return self._one("SELECT * FROM api_keys WHERE id = ?", (key_id,))
+
+    def api_key_by_hash(self, key_hash):
+        return self._one("SELECT * FROM api_keys WHERE key_hash = ?", (key_hash,))
+
+    def list_api_keys(self):
+        return self._query("SELECT * FROM api_keys ORDER BY id")
+
+    def touch_api_key(self, key_id, at):
+        with self._lock:
+            self._conn.execute("UPDATE api_keys SET last_used_at = ? WHERE id = ?", (at, key_id))
+
+    def revoke_api_key(self, key_id, ip=""):
+        with self._write() as conn:
+            changed = conn.execute("UPDATE api_keys SET revoked_at = ? WHERE id = ? AND "
+                                   "revoked_at IS NULL", (utc_now(), key_id)).rowcount
+            if not changed:
+                if conn.execute("SELECT 1 FROM api_keys WHERE id = ?", (key_id,)).fetchone():
+                    raise Conflict("api key %s is already revoked" % key_id)
+                raise NotFound("api key %s" % key_id)
+            self._audit(conn, "admin", None, "api_key_revoked", {"id": key_id}, ip)
+            revision = self._bump(conn)
+        return self.get_api_key(key_id), revision
+
+    # ---- partners ----
+    def create_partner(self, fields, ip=""):
+        with self._write() as conn:
+            cursor = conn.execute(
+                "INSERT INTO partners (name, kind, user_id, commission_pct, contact, note, "
+                "created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (fields["name"], fields["kind"], fields["user_id"], fields["commission_pct"],
+                 fields["contact"], fields["note"], utc_now()))
+            partner_id = cursor.lastrowid
+            self._audit(conn, "admin", fields["user_id"], "partner_created",
+                        dict(fields, partner_id=partner_id), ip)
+            revision = self._bump(conn)
+        return self.get_partner(partner_id), revision
+
+    def update_partner(self, partner_id, fields, ip=""):
+        fields = {key: value for key, value in fields.items() if key in PARTNER_FIELDS}
+        with self._write() as conn:
+            if conn.execute("SELECT 1 FROM partners WHERE id = ?", (partner_id,)).fetchone() is None:
+                raise NotFound("partner %s" % partner_id)
+            if fields:
+                conn.execute("UPDATE partners SET %s WHERE id = ?" % ", ".join(
+                    "%s = ?" % key for key in fields), list(fields.values()) + [partner_id])
+            self._audit(conn, "admin", None, "partner_updated", dict(fields, partner_id=partner_id),
+                        ip)
+            revision = self._bump(conn)
+        return self.get_partner(partner_id), revision
+
+    def get_partner(self, partner_id):
+        return self._one("SELECT * FROM partners WHERE id = ?", (partner_id,))
+
+    def list_partners(self):
+        return self._query("SELECT * FROM partners ORDER BY id")
+
+    # ---- signals ----
+    def find_signal_by_client_id(self, client_id):
+        if not client_id:
+            return None
+        return self._one("SELECT * FROM signals WHERE client_id = ?", (client_id,))
+
+    def signals_for_code(self, code):
+        return self._query("SELECT * FROM signals WHERE code = ? ORDER BY id", (code,))
+
+    def add_signals(self, rows, ip="", now_iso=None, convert_watch_code=None, actor="admin"):
+        """Insert signals in one transaction; returns (signals, revision)."""
+        columns = ("created_at", "action", "code", "name", "position_pct", "price_ref", "note",
+                   "strategy", "client_id", "expires_at", "batch_id", "entry_price",
+                   "change_pct", "held_days", "entry_signal_id")
+        ids = []
+        with self._write() as conn:
+            for row in rows:
+                row = dict(row, created_at=row.get("created_at") or now_iso or utc_now())
+                cursor = conn.execute("INSERT INTO signals (%s) VALUES (%s)" % (
+                    ", ".join(columns), ", ".join("?" * len(columns))),
+                    [row.get(column) for column in columns])
+                ids.append(cursor.lastrowid)
+            if convert_watch_code:
+                conn.execute("UPDATE signals SET converted_signal_id = ? WHERE action = 'watch' "
+                             "AND code = ? AND retracted = 0 AND converted_signal_id IS NULL "
+                             "AND expires_at > ?", (ids[0], convert_watch_code,
+                                                    now_iso or utc_now()))
+            self._audit(conn, actor, None, "signals_published",
+                        {"ids": ids, "actions": sorted({row["action"] for row in rows}),
+                         "codes": [row["code"] for row in rows]}, ip)
+            revision = self._bump(conn)
+        return [self.get_signal(signal_id) for signal_id in ids], revision
+
+    def retract_signal(self, signal_id, reason, ip="", actor="admin"):
+        with self._write() as conn:
+            changed = conn.execute(
+                "UPDATE signals SET retracted = 1, retract_reason = ? WHERE id = ?",
+                (reason, signal_id)).rowcount
+            if not changed:
+                raise NotFound("signal %s" % signal_id)
+            self._audit(conn, actor, None, "signal_retracted",
+                        {"id": signal_id, "reason": reason}, ip)
+            revision = self._bump(conn)
+        return self.get_signal(signal_id), revision
+
+    def get_signal(self, signal_id):
+        return self._one("SELECT * FROM signals WHERE id = ?", (signal_id,))
+
+    def list_signals(self, since_id=0, limit=200):
+        return self._query("SELECT * FROM signals WHERE id > ? ORDER BY id DESC LIMIT ?",
+                           (since_id, limit))
+
+    def trade_signals(self):
+        return self._query("SELECT * FROM signals WHERE action != 'watch' ORDER BY id")
+
+    def active_watch(self, now_iso):
+        return self._query("SELECT * FROM signals WHERE action = 'watch' AND retracted = 0 "
+                           "AND converted_signal_id IS NULL AND expires_at > ? ORDER BY id DESC",
+                           (now_iso,))
+
+    def latest_signal_id(self):
+        return self._one("SELECT COALESCE(MAX(id), 0) AS id FROM signals")["id"]
+
+    # ---- acks ----
+    def ack_signal(self, signal_id, user_id):
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO acks (signal_id, user_id, acked_at) VALUES (?, ?, ?)",
+                (signal_id, user_id, utc_now()))
+
+    def acked_users(self, signal_id):
+        return [row["user_id"] for row in self._query(
+            "SELECT user_id FROM acks WHERE signal_id = ? ORDER BY user_id", (signal_id,))]
+
+    # ---- snapshot ----
+    def export_snapshot(self):
+        with self._lock:
+            snapshot = {"format": SCHEMA_VERSION, "revision": self.revision(),
+                        "exported_at": utc_now()}
+            for table in SNAPSHOT_TABLES:
+                snapshot[table] = self._query("SELECT * FROM %s ORDER BY rowid" % table)
+            return snapshot
+
+    def is_empty(self):
+        return self._one("SELECT (SELECT COUNT(*) FROM users) + (SELECT COUNT(*) FROM signals) "
+                         "AS n")["n"] == 0
+
+    def import_snapshot(self, snapshot, force=False, ip=""):
+        if not force and not self.is_empty():
+            raise Conflict("server already has data; restore with force to overwrite it")
+        with self._write() as conn:
+            known = {table: {info[1] for info in conn.execute("PRAGMA table_info(%s)" % table)}
+                     for table in SNAPSHOT_TABLES}
+            for table in SNAPSHOT_TABLES + ("acks", "codes"):
+                conn.execute("DELETE FROM %s" % table)
+            for table in SNAPSHOT_TABLES:
+                for row in snapshot.get(table) or []:
+                    columns = [column for column in row if column in known[table]]
+                    conn.execute("INSERT INTO %s (%s) VALUES (%s)" % (
+                        table, ", ".join(columns), ", ".join("?" * len(columns))),
+                        [row[column] for column in columns])
+            self._audit(conn, "admin", None, "restored",
+                        {"revision": snapshot["revision"]}, ip)
+            conn.execute("UPDATE meta SET value = ? WHERE key = 'revision'",
+                         (str(int(snapshot["revision"])),))
+        return self.revision()
