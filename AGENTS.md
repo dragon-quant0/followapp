@@ -1,0 +1,86 @@
+# AGENTS.md — working in followapp
+
+For the owner and for AI assistants. Read this, then README.md, then the
+document of the part you change (docs/).
+
+## Rules
+
+- **Language**: code, comments, docs, logs and commit messages in English.
+  Text that customers or the trader read is Chinese on purpose (the app's
+  `mobile/src/core/i18n.ts`, tier labels in `followapp/memberships.py`, mail
+  subjects); keep a short English comment next to
+  such literals when the reason is not obvious. DNSPod's line name `默认`
+  must be sent as is.
+- **Comments** say what the code cannot: a constraint, a reason, an outside
+  rule. Not what the next line does.
+- **Separation of concerns** (the owner's rule): on every end, design, data
+  and behaviour live apart, and each feature in its own module.
+  - Server: domain rules without I/O in `followapp/` (`memberships.py`,
+    `positions.py`, `statements.py`); storage in `server/store.py`; one route
+    module per feature in `server/routes/`, sharing only `server/context.py`
+    and `server/auth.py`; `server/api.py` only assembles them.
+  - App: data and pure logic in `mobile/src/core/` (types, API client,
+    calculations; unit-tested), behaviour in `mobile/src/state/` (one hook
+    per feature: session, signals, picks, statements, navigation, push),
+    design in `mobile/src/screens/` and `mobile/src/ui/` (display what they
+    are given, report taps through callbacks), device APIs in
+    `mobile/src/platform/`; `App.tsx` only wires them.
+  - Admin console: `followapp/admin/static/index.html` is still one file
+    with every tab (not split yet).
+  A new feature gets its own module on each end instead of growing an
+  existing one.
+- **Secrets never in the repo** (it is public): `.env`, `deploy/cloud/local/`
+  (VM state, CAM keys, the backup key, server secrets, the Android release
+  key) and generated native projects (`mobile/android`, `mobile/ios`,
+  `mobile/harmony`) are git-ignored. CI secrets are GitHub Actions secrets
+  (docs/ci.md). Huawei's tools are not redistributed here.
+- **Wire format**: a field changed in `followapp/schemas.py` changes in
+  `mobile/src/core/types.ts`.
+- **Database**: `followapp/server/store.py` `SCHEMA_VERSION`; a change to a
+  deployed schema needs a `MIGRATIONS` entry, and snapshots must restore.
+- **Tests before a commit**: `make test` (or the part you touched:
+  `make test-server`, `test-mobile`, `test-cloud`). A change
+  to the app's native setup: `npm run prebuild:android`, `prebuild:ios` and
+  `prebuild:harmony` in `mobile/` still work, and the apps workflow passes.
+- **Docs follow the code**: a changed endpoint, setting or tier changes
+  docs/follow_app.md; security-relevant changes docs/security.md; cloud
+  changes docs/cloud.md. Mark what is not done as "not implemented yet".
+  The owner's decision documents have a Chinese companion
+  (`docs/delivery.zh.md`, `docs/hosting.zh.md`); the English file is the
+  source, both change together.
+- **Commits**: author `com0do <24559099+com0do@users.noreply.github.com>`.
+  Until the owner starts maintaining the repository, the history stays one
+  commit per part (server, deployment, mobile app, CI, docs): fold a change
+  into the commit of its part (`git commit --fixup` + `git rebase -i
+  --autosquash`) and push with `git push --force-with-lease`.
+
+## Cloud and money
+
+- Ask before anything that costs money or changes the Tencent Cloud or
+  Aliyun account beyond `make cloud-up` / `cloud-down` of the hourly test
+  VM. `make cloud-cycle` always destroys what it made. `infra.py` only destroys VMs it
+  made (tagged `followapp-cloud=<env>`) and billed by the hour; it never
+  touches a prepaid production VM.
+- The build machine reaches VMs through TAT (its proxy blocks SSH,
+  docs/cloud.md). Never print the contents of `deploy/cloud/local/`.
+- No server gets an account's own key: the server uses the CAM user
+  `followapp-server` (add backups, send mail) and the Aliyun RAM user
+  `followapp-sms` (send SMS codes).
+
+## Where things are
+
+| Need | Where |
+|---|---|
+| a tier or its defaults | `followapp/memberships.py`; prices, terms and the trial at run time: `followapp/plans.py`, `routes/admin_billing.py` |
+| plans, orders, payment (docs/payments.md) | `followapp/plans.py`, `routes/plans.py`, `routes/admin_billing.py`, `admin/static/js/plans.js`, `js/orders.js`, `mobile/src/screens/PlansScreen.tsx`, `src/state/usePlans.ts` |
+| who gets a push | `followapp/server/context.py` (`announce`), `hub.py` (apps on screen), `push.py` (JPush, rate limit) |
+| the admin console | `followapp/admin/web.py`, `admin/static/` (markup, `admin.css`, `js/` one module per tab) |
+| registration, codes, logins | `followapp/server/routes/accounts.py`, `verify.py`, `tencentcloud.py`, `aliyun.py` |
+| who is calling (tokens, API keys, admin) | `followapp/server/auth.py` |
+| picks, monthly statements | `followapp/server/routes/picks.py`, `routes/statements.py`, `statement_job.py`, `followapp/statements.py` |
+| backups | `followapp/server/backup.py`, `deploy/cloud/infra.py storage` |
+| contact details encrypted in the database | `followapp/server/fields.py`, `store.py` (`SEALED`) |
+| the web app and its notifications | `mobile/src/platform/*.web.ts`, `mobile/public/`, `followapp/server/webpush.py`, `routes/web_push.py`, `make web` |
+| the app's security settings per platform | `mobile/plugins/withNetworkSecurity.js`, pins in `mobile/app.config.ts` |
+| the HarmonyOS build | `mobile/metro.config.js`, `react-native.config.js`, `.npmrc`, `app.config.ts` `harmony` |
+| CI, the network test | `.github/workflows/` (`cloud-test.yml`: the network test against a test VM), docs/ci.md, docs/cloud.md |
