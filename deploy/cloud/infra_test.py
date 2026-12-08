@@ -1,0 +1,596 @@
+#!/usr/bin/env python3
+"""deploy/cloud/infra.py against a fake tccli (cvm, vpc, dnspod, cam, cos) and
+a fake aliyun CLI (ram) in memory: python3 -m unittest -q infra_test (in
+deploy/cloud)."""
+
+import base64
+import hashlib
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import infra
+
+
+class FakeCloud:
+    def __init__(self):
+        self.vms, self.sgs, self.records, self.users, self.policies = {}, {}, {}, {}, {}
+        self.buckets, self.calls = set(), []
+        self.ram_users, self.ram_policies, self.ram_attached, self.ram_keys = {}, {}, set(), {}
+        self.n = 0
+        self.ips = (f"203.0.113.{i}" for i in range(10, 250))
+
+    def __call__(self, cmd):
+        assert cmd[0] in ("tccli", "aliyun"), cmd
+        args, rest = {}, cmd[3:]
+        if "--cli-input-json" in rest:
+            path = rest[rest.index("--cli-input-json") + 1].removeprefix("file://")
+            args = json.loads(Path(path).read_text())
+        else:
+            for k, v in zip(rest[::2], rest[1::2]):
+                try:
+                    args[k[2:]] = json.loads(v)
+                except ValueError:
+                    args[k[2:]] = v
+        self.calls.append((cmd[1], cmd[2], args))
+        return getattr(self, f"{cmd[1]}_{cmd[2]}")(args)
+
+    def actions(self):
+        return [a for _, a, _ in self.calls]
+
+    def new_id(self, prefix):
+        self.n += 1
+        return f"{prefix}-{self.n:08d}"
+
+    # ---- cvm ----
+    def cvm_DescribeInstances(self, a):
+        out = []
+        for v in self.vms.values():
+            if "InstanceIds" in a and v["InstanceId"] not in a["InstanceIds"]:
+                continue
+            if any(not any(t["Key"] == f["Name"].removeprefix("tag:") and t["Value"] in f["Values"]
+                           for t in v["Tags"]) for f in a.get("Filters", [])):
+                continue
+            if v["InstanceState"] == "PENDING":
+                v["InstanceState"], v["PublicIpAddresses"] = "RUNNING", [next(self.ips)]
+            out.append(dict(v))
+        return {"InstanceSet": out}
+
+    def cvm_RunInstances(self, a):
+        if a.get("DryRun"):
+            raise infra.Fail("tccli cvm RunInstances: code:DryRunOperation")
+        vid = self.new_id("ins")
+        self.vms[vid] = {"InstanceId": vid, "InstanceName": a["InstanceName"], "InstanceState": "PENDING",
+                         "PublicIpAddresses": None, "InstanceChargeType": a["InstanceChargeType"],
+                         "Tags": a["TagSpecification"][0]["Tags"], "CreatedTime": "2026-12-08T08:00:00Z",
+                         "run": a}
+        return {"InstanceIdSet": [vid]}
+
+    def cvm_TerminateInstances(self, a):
+        for vid in a["InstanceIds"]:
+            self.vms[vid]["InstanceState"] = "SHUTDOWN"
+        return {}
+
+    def tat_DescribeAutomationAgentStatus(self, a):
+        return {"AutomationAgentSet": [{"InstanceId": i, "AgentStatus": "Online"} for i in a["InstanceIds"]]}
+
+    def cvm_InquiryPriceRunInstances(self, a):
+        return {"Price": {"InstancePrice": {"UnitPriceDiscount": 0.09},
+                          "BandwidthPrice": {"UnitPriceDiscount": 1.0}}}
+
+    # ---- vpc ----
+    def vpc_DescribeSecurityGroups(self, a):
+        name = a["Filters"][0]["Values"][0]
+        return {"SecurityGroupSet": [{"SecurityGroupId": k} for k, v in self.sgs.items() if v["name"] == name]}
+
+    def vpc_CreateSecurityGroup(self, a):
+        sg = self.new_id("sg")
+        self.sgs[sg] = {"name": a["GroupName"], "Ingress": [], "Egress": []}
+        return {"SecurityGroup": {"SecurityGroupId": sg}}
+
+    def vpc_DescribeSecurityGroupPolicies(self, a):
+        sg = self.sgs[a["SecurityGroupId"]]
+        return {"SecurityGroupPolicySet": {"Ingress": sg["Ingress"], "Egress": sg["Egress"]}}
+
+    def vpc_CreateSecurityGroupPolicies(self, a):
+        for k, v in a["SecurityGroupPolicySet"].items():
+            self.sgs[a["SecurityGroupId"]][k] += v
+        return {}
+
+    # ---- dnspod ----
+    def dnspod_DescribeRecordList(self, a):
+        if not self.records:
+            raise infra.Fail("tccli dnspod DescribeRecordList: code:ResourceNotFound.NoDataOfRecord")
+        return {"RecordList": list(self.records.values())}
+
+    def dnspod_CreateRecord(self, a):
+        assert a["RecordLine"] == "默认"
+        rid = 1000 + len(self.records) + self.n
+        self.n += 1
+        self.records[rid] = {"RecordId": rid, "Name": a["SubDomain"], "Type": a["RecordType"], "Value": a["Value"]}
+        return {"RecordId": rid}
+
+    def dnspod_ModifyRecord(self, a):
+        self.records[a["RecordId"]].update(Value=a["Value"])
+        return {}
+
+    def dnspod_DeleteRecord(self, a):
+        del self.records[a["RecordId"]]
+        return {}
+
+    # ---- cam ----
+    def cam_GetUserAppId(self, a):
+        return {"OwnerUin": "100000000001", "AppId": 1250000000}
+
+    def cam_GetUser(self, a):
+        if a["Name"] not in self.users:
+            raise infra.Fail("tccli cam GetUser: code:ResourceNotFound.UserNotExist")
+        return self.users[a["Name"]]
+
+    def cam_AddUser(self, a):
+        assert a["ConsoleLogin"] == 0
+        uin = 200000000000 + len(self.users)
+        self.users[a["Name"]] = {"Name": a["Name"], "Uin": uin, "keys": [], "attached": set()}
+        return {"Uin": uin}
+
+    def cam_ListPolicies(self, a):
+        return {"List": [{"PolicyId": pid, "PolicyName": p["name"]} for pid, p in self.policies.items()
+                         if a["Keyword"] in p["name"]]}
+
+    def cam_CreatePolicy(self, a):
+        pid = 300 + len(self.policies)
+        self.policies[pid] = {"name": a["PolicyName"], "document": a["PolicyDocument"]}
+        return {"PolicyId": pid}
+
+    def cam_GetPolicy(self, a):
+        return {"PolicyDocument": self.policies[a["PolicyId"]]["document"]}
+
+    def cam_UpdatePolicy(self, a):
+        self.policies[a["PolicyId"]]["document"] = a["PolicyDocument"]
+        return {}
+
+    def user_by_uin(self, uin):
+        return next(u for u in self.users.values() if u["Uin"] == uin)
+
+    def cam_ListAttachedUserPolicies(self, a):
+        return {"List": [{"PolicyId": pid} for pid in self.user_by_uin(a["TargetUin"])["attached"]]}
+
+    def cam_AttachUserPolicy(self, a):
+        self.user_by_uin(a["AttachUin"])["attached"].add(a["PolicyId"])
+        return {}
+
+    def cam_ListAccessKeys(self, a):
+        return {"AccessKeys": [{"AccessKeyId": k} for k in self.user_by_uin(a["TargetUin"])["keys"]]}
+
+    def cam_CreateAccessKey(self, a):
+        user = self.user_by_uin(a["TargetUin"])
+        key = f"AKID{user['Name']}{len(user['keys'])}"
+        user["keys"].append(key)
+        return {"AccessKey": {"AccessKeyId": key, "SecretAccessKey": "secret-of-" + key}}
+
+    # ---- ses ----
+    ses_identity = None
+    ses_senders = ()
+    ses_templates = ()
+
+    def ses_attributes(self):
+        return [{"Type": "TXT", "SendDomain": "dragon-quant0.site", "ExpectedValue": "v=spf1 include:qcloudmail.com ~all"},
+                {"Type": "TXT", "SendDomain": "qcloud._domainkey.dragon-quant0.site", "ExpectedValue": "v=DKIM1; k=rsa; p=MIIB"},
+                {"Type": "MX", "SendDomain": "dragon-quant0.site", "ExpectedValue": "mxbiz1.qq.com"}]
+
+    def ses_GetEmailIdentity(self, a):
+        if self.ses_identity is None:
+            raise infra.Fail("tccli ses GetEmailIdentity: code:FailedOperation.NotExistDomain")
+        return self.ses_identity
+
+    def ses_CreateEmailIdentity(self, a):
+        self.ses_identity = {"VerifiedForSendingStatus": False, "Attributes": self.ses_attributes()}
+        return self.ses_identity
+
+    def ses_UpdateEmailIdentity(self, a):
+        values = {(r["Name"], r["Type"], r["Value"]) for r in self.records.values()}
+        ok = all((infra.relative(x["SendDomain"], "dragon-quant0.site"), x["Type"], x["ExpectedValue"]) in values
+                 for x in self.ses_attributes())
+        self.ses_identity["VerifiedForSendingStatus"] = ok
+        return self.ses_identity
+
+    def ses_ListEmailAddress(self, a):
+        return {"EmailSenders": [{"EmailAddress": x} for x in self.ses_senders]}
+
+    def ses_CreateEmailAddress(self, a):
+        self.ses_senders = (*self.ses_senders, a["EmailAddress"])
+        self.ses_sender_name = a["EmailSenderName"]
+        return {}
+
+    def ses_ListEmailTemplates(self, a):
+        return {"TemplatesMetadata": list(self.ses_templates), "TotalCount": len(self.ses_templates)}
+
+    def ses_CreateEmailTemplate(self, a):
+        tid = 1000 + len(self.ses_templates)
+        self.ses_templates = (*self.ses_templates, {"TemplateID": tid, "TemplateName": a["TemplateName"],
+                                                    "TemplateStatus": 1, "text": base64.b64decode(a["TemplateContent"]["Text"]).decode()})
+        return {"TemplateID": tid}
+
+    # ---- aliyun ram ----
+    def ram_GetUser(self, a):
+        if a["UserName"] not in self.ram_users:
+            raise infra.Fail("aliyun ram GetUser: ERROR: SDK.ServerError ErrorCode: EntityNotExist.User")
+        return {"User": self.ram_users[a["UserName"]]}
+
+    def ram_CreateUser(self, a):
+        self.ram_users[a["UserName"]] = {"UserName": a["UserName"], "Comments": a["Comments"]}
+        return {}
+
+    def ram_GetPolicy(self, a):
+        if a["PolicyName"] not in self.ram_policies:
+            raise infra.Fail("aliyun ram GetPolicy: ErrorCode: EntityNotExist.Policy")
+        return {"DefaultPolicyVersion": {"PolicyDocument": json.dumps(self.ram_policies[a["PolicyName"]])}}
+
+    def ram_CreatePolicy(self, a):
+        self.ram_policies[a["PolicyName"]] = a["PolicyDocument"]
+        return {}
+
+    def ram_CreatePolicyVersion(self, a):
+        assert a["SetAsDefault"] is True
+        self.ram_policies[a["PolicyName"]] = a["PolicyDocument"]
+        return {}
+
+    def ram_ListPoliciesForUser(self, a):
+        return {"Policies": {"Policy": [{"PolicyType": t, "PolicyName": n}
+                                        for u, t, n in self.ram_attached if u == a["UserName"]]}}
+
+    def ram_AttachPolicyToUser(self, a):
+        self.ram_attached.add((a["UserName"], a["PolicyType"], a["PolicyName"]))
+        return {}
+
+    def ram_ListAccessKeys(self, a):
+        return {"AccessKeys": {"AccessKey": [{"AccessKeyId": k} for k in self.ram_keys.get(a["UserName"], [])]}}
+
+    def ram_CreateAccessKey(self, a):
+        key = self.new_id("LTAI")
+        self.ram_keys.setdefault(a["UserName"], []).append(key)
+        return {"AccessKey": {"AccessKeyId": key, "AccessKeySecret": "s-" + key}}
+
+    # ---- cos: text, not JSON ----
+    def plain(self, cmd):
+        self.calls.append((cmd[1], cmd[2], cmd[3:]))
+        if cmd[2] == "list_buckets":
+            rows = "".join(f"{b:<52}{r:<17}2026-12-08T08:00:00Z\n" for b, r in sorted(self.buckets))
+            return f"BucketName    Region    CreationDate\n----\n{rows}\n"
+        assert cmd[2] == "create_bucket", cmd
+        self.buckets.add((cmd[cmd.index("--bucket") + 1], cmd[cmd.index("--region") + 1]))
+        return ""
+
+
+class FakeCos:
+    def __init__(self):
+        self.versioning, self.lifecycle, self.keys = False, None, []
+        self.objects, self.blobs = {}, {}
+
+    def list_objects(self, prefix):
+        return "".join(f"<Key>{key}</Key>" for key in self.blobs if key.startswith(prefix))
+
+    def object_versions(self, key):
+        return [str(n) for n in reversed(range(len(self.blobs.get(key, []))))]
+
+    def get_object(self, key, version_id=None):
+        return self.blobs[key][int(version_id)]
+
+    def head_object(self, key):
+        if key not in self.objects:
+            raise Exception("COS HEAD /%s: 404" % key)
+        return {"content-length": str(self.objects[key])}
+
+    def presigned_url(self, key, seconds):
+        return f"https://bucket.cos/{key}?q-sign-time={seconds}"
+
+    def __call__(self, key_id, secret, bucket, region):
+        self.keys.append((key_id, bucket, region))
+        return self
+
+    def put_versioning(self):
+        self.versioning = True
+
+    def put_lifecycle(self, noncurrent):
+        self.lifecycle = noncurrent
+
+
+class InfraTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.local = Path(self.tmp.name) / "local"
+        self.local.mkdir()
+        key = Path(self.tmp.name) / "id"
+        key.with_name("id.pub").write_text("ssh-ed25519 AAAA test\n")
+        (self.local / "infra.toml").write_text(
+            f'[vm]\naccess = "ssh"\ntcp = [22, 80, 443]\n'
+            f'[ssh]\nkey = "{key}"\nproxy = "ncat --proxy 10.0.0.1:8080 --proxy-type http %h %p"\n')
+        self.cloud = FakeCloud()
+        self.ssh_calls = []
+        self.lines = []
+        self.infra = infra.Infra("test", self.local, run=self.cloud, ssh=self.ssh, sleep=lambda s: None,
+                                 out=self.lines.append, plain=self.cloud.plain)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def ssh(self, cmd):
+        self.ssh_calls.append(cmd)
+        return 0
+
+    def test_up_makes_the_vm_firewall_dns_and_ssh_config(self):
+        self.infra.plan()
+        self.assertIn("price: 0.09 CNY an hour, traffic out 1.0 CNY per GB", self.lines)
+        self.infra.up()
+        (vid, vm), = self.cloud.vms.items()
+        run = vm["run"]
+        self.assertEqual(run["InstanceChargeType"], "POSTPAID_BY_HOUR")
+        self.assertEqual(run["TagSpecification"][0]["Tags"], [{"Key": "followapp-cloud", "Value": "test"}])
+        self.assertIn("ssh-ed25519 AAAA test", base64.b64decode(run["UserData"]).decode())
+        (sg,) = self.cloud.sgs.values()
+        self.assertEqual(sorted(r.get("Port", "") for r in sg["Ingress"]), ["", "22", "443", "80"])
+        ip = vm["PublicIpAddresses"][0]
+        short = vid.removeprefix("ins-")
+        self.assertEqual(sorted((r["Name"], r["Value"]) for r in self.cloud.records.values()),
+                         [("app", ip), ("test-%s" % short, ip), ("test-api", ip)])
+        ssh = (self.local / "infra-test.ssh").read_text()
+        self.assertIn(f"HostName {ip}", ssh)
+        self.assertIn("ProxyCommand ncat --proxy 10.0.0.1:8080", ssh)
+        self.assertEqual(oct((self.local / "infra-test.ssh").stat().st_mode & 0o777), "0o600")
+        self.assertEqual(self.ssh_calls[0][-1], "cloud-init status --wait >/dev/null 2>&1; sudo -n true")
+        with self.assertRaises(infra.Fail):
+            self.infra.up()
+        self.lines.clear()
+        self.infra.env_vars()
+        self.assertIn("CLOUD_DOMAIN=${CLOUD_DOMAIN:-'test-api.dragon-quant0.site, app.dragon-quant0.site, "
+                      "test-%s.dragon-quant0.site'}" % short,
+                      self.lines)
+        self.assertIn("CLOUD_TEST_DOMAIN=${CLOUD_TEST_DOMAIN:-test-%s.dragon-quant0.site}" % short, self.lines)
+        self.assertTrue(self.lines[0].startswith('if [ -z "${CLOUD_HOST:-}" ]; then CLOUD_HOST=followapp-test;'))
+        self.assertIn(f"CLOUD_INSTANCE={vid}; CLOUD_REGION=ap-hongkong; CLOUD_ADDRESS={ip};", self.lines[0])
+        self.assertIn("CLOUD_TRANSPORT=${CLOUD_TRANSPORT:-ssh};", self.lines[0])
+
+    def test_up_waits_for_the_tat_agent_without_ssh(self):
+        (self.local / "infra.toml").write_text(self.local.joinpath("infra.toml").read_text().replace(
+            'access = "ssh"', 'access = "tat"'))
+        tat_runs = []
+        import tat
+        tat.run = lambda vid, region, script, timeout=600: tat_runs.append((vid, region, script)) or (0, "")
+        self.infra = infra.Infra("test", self.local, run=self.cloud, ssh=self.ssh, sleep=lambda s: None,
+                                 out=self.lines.append, plain=self.cloud.plain)
+        self.infra.up()
+        self.assertEqual(self.ssh_calls, [])
+        self.assertEqual(tat_runs[0][1], "ap-hongkong")
+        self.assertIn("cloud-init status --wait", tat_runs[0][2])
+
+    def test_down_deletes_the_records_then_the_vm(self):
+        self.infra.up()
+        self.cloud.dnspod_CreateRecord({"SubDomain": "www", "RecordType": "A", "RecordLine": "默认",
+                                        "Value": "198.51.100.1"})
+        self.infra.down()
+        (vm,) = self.cloud.vms.values()
+        self.assertEqual(vm["InstanceState"], "SHUTDOWN")
+        self.assertEqual([r["Name"] for r in self.cloud.records.values()], ["www"])
+        self.assertFalse((self.local / "infra-test.json").exists())
+        self.assertFalse((self.local / "infra-test.ssh").exists())
+
+    def test_down_leaves_a_vm_that_is_not_ours_or_not_hourly(self):
+        self.infra.up()
+        (vm,) = self.cloud.vms.values()
+        vm["InstanceChargeType"] = "PREPAID"
+        with self.assertRaises(infra.Fail):
+            self.infra.down()
+        vm["InstanceChargeType"], vm["Tags"] = "POSTPAID_BY_HOUR", []
+        with self.assertRaises(infra.Fail):
+            self.infra.down()
+        self.assertEqual(vm["InstanceState"], "RUNNING")
+
+    def test_up_refuses_tagged_vms_it_does_not_manage(self):
+        self.infra.up()
+        (self.local / "infra-test.json").unlink()
+        with self.assertRaises(infra.Fail) as e:
+            self.infra.up()
+        self.assertIn("tagged VMs not in infra-test.json", str(e.exception))
+
+    def test_storage_makes_the_bucket_users_keys_and_server_settings(self):
+        cos = FakeCos()
+        storage = infra.Storage(self.infra, cos_client=cos)
+        storage.up()
+        self.assertEqual(self.cloud.buckets, {("followapp-backup-1250000000", "ap-guangzhou")})
+        self.assertTrue(cos.versioning)
+        self.assertEqual(cos.lifecycle, 30)
+        self.assertEqual(cos.keys[0][0], "AKIDfollowapp-ops0")
+        server = json.loads(self.cloud.policies[300]["document"])
+        self.assertEqual(server["statement"][0], {
+            "effect": "allow", "action": ["name/cos:PutObject"],
+            "resource": ["qcs::cos:ap-guangzhou:uid/1250000000:followapp-backup-1250000000/backups/*"]})
+        ops = json.loads(self.cloud.policies[301]["document"])
+        self.assertNotIn("name/cos:DeleteObject", ops["statement"][0]["action"])
+        env = dict(line.split("=", 1) for line in (self.local / "server-cloud.env").read_text().splitlines())
+        self.assertEqual(env["TENCENT_SECRET_ID"], "AKIDfollowapp-server0")
+        self.assertEqual(env["FOLLOWAPP_BACKUP_BUCKET"], "followapp-backup-1250000000")
+        self.assertEqual(len(base64.b64decode(env["FOLLOWAPP_BACKUP_KEY"])), 32)
+        for name in ("followapp-server.key", "followapp-ops.key", "backup.key", "server-cloud.env"):
+            self.assertEqual(oct((self.local / name).stat().st_mode & 0o777), "0o600", name)
+        backup_key = (self.local / "backup.key").read_text()
+        created = self.cloud.actions().count("CreateAccessKey")
+        storage.up()
+        self.assertEqual(self.cloud.actions().count("CreateAccessKey"), created)
+        self.assertEqual((self.local / "backup.key").read_text(), backup_key)
+        self.assertEqual(self.cloud.actions().count("create_bucket"), 1)
+
+
+    def test_mail_sets_up_the_domain_sender_and_templates_then_the_server_settings(self):
+        mail = infra.Mail(self.infra)
+        mail.plan()
+        self.assertIn("mail: dragon-quant0.site in SES ap-hongkong: not there (up adds it)", self.lines)
+        mail.up()
+        records = {(r["Name"], r["Type"]): r["Value"] for r in self.cloud.records.values()}
+        self.assertEqual(records[("@", "TXT")], "v=spf1 include:qcloudmail.com ~all")
+        self.assertEqual(records[("qcloud._domainkey", "TXT")], "v=DKIM1; k=rsa; p=MIIB")
+        self.assertEqual(records[("_dmarc", "TXT")], "v=DMARC1; p=none")
+        self.assertEqual(records[("@", "MX")], "mxbiz1.qq.com")
+        self.assertEqual(self.cloud.ses_senders, ("noreply@dragon-quant0.site",))
+        self.assertEqual(self.cloud.ses_sender_name, "跟仓助手")
+        names = [t["TemplateName"] for t in self.cloud.ses_templates]
+        self.assertEqual(names, ["followapp-register", "followapp-reset", "followapp-login"])
+        self.assertTrue(all("{{code}}" in t["text"] and "{{minutes}}" in t["text"] for t in self.cloud.ses_templates))
+        self.assertFalse((self.local / "server-mail.env").exists())
+        for t in self.cloud.ses_templates:
+            t["TemplateStatus"] = 0
+        mail.up()
+        self.assertEqual(self.cloud.actions().count("CreateEmailTemplate"), 3)
+        self.assertEqual(self.cloud.actions().count("CreateEmailIdentity"), 1)
+        env = dict(line.split("=", 1) for line in (self.local / "server-mail.env").read_text().splitlines())
+        self.assertEqual(env, {"FOLLOWAPP_SES_REGION": "ap-hongkong",
+                               "FOLLOWAPP_SES_FROM": "跟仓助手 <noreply@dragon-quant0.site>",
+                               "FOLLOWAPP_SES_TEMPLATE_REGISTER": "1000", "FOLLOWAPP_SES_TEMPLATE_RESET": "1001",
+                               "FOLLOWAPP_SES_TEMPLATE_LOGIN": "1002"})
+
+    def test_mail_refuses_to_replace_another_spf_record(self):
+        self.cloud.dnspod_CreateRecord({"SubDomain": "@", "RecordType": "TXT", "RecordLine": "默认",
+                                        "Value": '"v=spf1 include:_spf.example.com ~all"'})
+        with self.assertRaises(infra.Fail) as e:
+            infra.Mail(self.infra).up()
+        self.assertIn("merge", str(e.exception))
+
+    def test_sms_makes_a_send_only_ram_user_its_key_and_the_server_settings(self):
+        sms = infra.Sms(self.infra)
+        sms.plan()
+        self.assertIn("RAM user followapp-sms: made by sms up; may only dypns:SendSmsVerifyCode", self.lines)
+        sms.up()
+        sms.up()
+        self.assertEqual(self.cloud.actions().count("CreateUser"), 1)
+        self.assertEqual(self.cloud.actions().count("CreateAccessKey"), 1)
+        self.assertEqual(self.cloud.ram_policies["followapp-sms-send"]["Statement"],
+                         [{"Effect": "Allow", "Action": ["dypns:SendSmsVerifyCode"], "Resource": "*"}])
+        self.assertEqual(self.cloud.ram_attached, {("followapp-sms", "Custom", "followapp-sms-send")})
+        env = dict(line.split("=", 1) for line in (self.local / "server-sms.env").read_text().splitlines())
+        self.assertEqual(env, {"ALIYUN_ACCESS_KEY_ID": "LTAI-00000001",
+                               "ALIYUN_ACCESS_KEY_SECRET": "s-LTAI-00000001",
+                               "FOLLOWAPP_ALIYUN_SMS_SIGN": "速通互联验证码",
+                               "FOLLOWAPP_ALIYUN_SMS_TEMPLATE_REGISTER": "100001",
+                               "FOLLOWAPP_ALIYUN_SMS_TEMPLATE_RESET": "100003",
+                               "FOLLOWAPP_ALIYUN_SMS_TEMPLATE_LOGIN": "100001"})
+        self.assertEqual((self.local / "server-sms.env").stat().st_mode & 0o777, 0o600)
+        self.cloud.ram_policies["followapp-sms-send"] = {"Version": "1", "Statement": []}
+        sms.up()
+        self.assertEqual(self.cloud.actions().count("CreatePolicyVersion"), 1)
+
+    def test_sms_test_retries_while_a_new_key_is_not_accepted_yet(self):
+        sent = []
+
+        class Sender:
+            def send(self, phone, code, purpose, minutes):
+                sent.append((phone, purpose, minutes))
+                if len(sent) < 3:
+                    raise Exception("InvalidAccessKeyId.NotFound: Specified access key is not found.")
+
+        infra.Sms(self.infra).test("15200000001", Sender())
+        self.assertEqual(sent, [("15200000001", "register", 10)] * 3)
+        self.assertIn("sms: a registration code went to 152****0001 under 速通互联验证码, template 100001",
+                      self.lines)
+
+    def test_harmony_tools_go_into_a_private_release_then_the_ci_secrets(self):
+        calls, secrets, names, repos = [], {}, set(), {}
+        assets, released, failures = [{"name": "stale.zip", "size": 1, "state": "starter"}], [], [1]
+
+        def gh(*args):
+            calls.append(args)
+            if args[:2] == ("repo", "view"):
+                return (0, repos[args[2]] + "\n", "") if args[2] in repos else (1, "", "not found")
+            if args[:2] == ("repo", "create"):
+                repos[args[2]] = "PRIVATE"
+            if args[:2] == ("release", "view"):
+                return (0, json.dumps({"assets": assets}), "") if released else (1, "", "release not found")
+            if args[:2] == ("release", "create"):
+                released.append(True)
+            if args[:2] == ("release", "upload"):
+                if failures:
+                    failures.pop()
+                    return 1, "", "HTTP 408: Upload body timed out"
+                assets.append({"name": Path(args[3]).name, "size": Path(args[3]).stat().st_size,
+                               "state": "uploaded"})
+            if args == ("api", "repos/dragon-quant0/harmony-tools/readme"):
+                return 1, "", "Not Found"
+            return 0, "", ""
+
+        tools = infra.HarmonyTools(self.infra, gh, lambda name, value: secrets.update({name: value}),
+                                   lambda: names)
+        tools.MIN_BYTES, tools.PART_BYTES = 10, 64
+        zip_path = self.local / "tools-6.1.zip"
+        tools.explain(zip_path)
+        self.assertTrue(any("dragon-quant0/harmony-tools" in line for line in self.lines))
+        with self.assertRaises(infra.Fail) as e:
+            tools.up(zip_path, "ab" * 32)
+        self.assertIn("not found", str(e.exception))
+        zip_path.write_bytes(b"PK" * 50)
+        with self.assertRaises(infra.Fail):
+            tools.up(zip_path, "not-a-hash")
+        with self.assertRaises(infra.Fail) as e:
+            tools.up(zip_path, "ab" * 32)
+        self.assertIn("not Huawei's file", str(e.exception))
+        sha = hashlib.sha256(b"PK" * 50).hexdigest()
+        self.lines.clear()
+        tools.up(zip_path, sha.upper())
+        self.assertIn(("repo", "create", "dragon-quant0/harmony-tools", "--private", "--description",
+                       "Huawei's Command Line Tools for followapp's CI; private, not to be shared"), calls)
+        readme = next(c for c in calls if c[:3] == ("api", "-X", "PUT"))
+        self.assertEqual(readme[3], "repos/dragon-quant0/harmony-tools/contents/README.md")
+        uploads = [Path(c[3]).name for c in calls if c[:2] == ("release", "upload")]
+        self.assertEqual(uploads, ["tools-6.1.zip.001", "tools-6.1.zip.001", "tools-6.1.zip.002"])
+        self.assertIn(("release", "delete-asset", "tools-6.1", "stale.zip", "--repo",
+                       "dragon-quant0/harmony-tools", "--yes"), calls)
+        calls.clear()
+        tools.up(zip_path, sha)
+        self.assertFalse([c for c in calls if c[:2] == ("release", "upload")])
+        self.assertEqual(secrets, {"HARMONY_TOOLS_REPO": "dragon-quant0/harmony-tools",
+                                   "HARMONY_TOOLS_TAG": "tools-6.1", "HARMONY_TOOLS_SHA256": sha})
+        self.assertTrue(any("Fine-grained tokens" in line for line in self.lines))
+        repos["dragon-quant0/harmony-tools"] = "PUBLIC"
+        with self.assertRaises(infra.Fail) as e:
+            tools.up(zip_path, sha)
+        self.assertIn("private repository", str(e.exception))
+
+    def test_storage_latest_is_the_decrypted_backup_as_a_restore_body(self):
+        (self.local / "followapp-ops.key").write_text(json.dumps({"id": "AKID", "secret": "s"}))
+        key = bytes(range(32))
+        (self.local / "backup.key").write_text(base64.b64encode(key).decode() + "\n")
+        cos = FakeCos()
+        storage = infra.Storage(self.infra, cos_client=cos)
+        out = io.StringIO()
+        storage.latest(out)
+        self.assertEqual(out.getvalue(), "")
+        from followapp.server.backup import OBJECT, encrypt
+        cos.blobs[OBJECT] = [encrypt(key, {"format": 9, "revision": 30, "exported_at": "then",
+                                           "users": [{"id": 1}], "signals": []}),
+                             encrypt(key, {"format": 9, "revision": 0, "exported_at": "now",
+                                           "users": [], "signals": []})]
+        storage.latest(out)
+        self.assertEqual(json.loads(out.getvalue())["snapshot"]["revision"], 30)
+
+    def test_harmony_signing_waits_for_huawei_s_own_tools_then_zips_the_material(self):
+        for name in infra.HarmonySigning.FILES:
+            (self.local / name).write_bytes(b"x" + name.encode())
+        (self.local / "harmony-release.env").write_text(
+            "HARMONY_KEY_ALIAS=followapp\nHARMONY_STORE_PASSWORD=pw1\nHARMONY_KEY_PASSWORD=pw1\n")
+        secrets, names = {}, set()
+        signing = infra.HarmonySigning(self.infra, lambda: names, lambda name, value: secrets.update({name: value}))
+        with self.assertRaises(infra.Fail) as e:
+            signing.up()
+        self.assertIn("harmony-tools first", str(e.exception))
+        names.update({"HARMONY_TOOLS_SHA256", "HARMONY_TOOLS_TOKEN"})
+        signing.up()
+        import zipfile
+        archive = zipfile.ZipFile(io.BytesIO(base64.b64decode(secrets["HARMONY_SIGNING_BASE64"])))
+        self.assertEqual(sorted(archive.namelist()), sorted(infra.HarmonySigning.FILES + ("signing.json",)))
+        config = json.loads(archive.read("signing.json"))
+        self.assertEqual(config["material"]["storeFile"], "harmony-release.p12")
+        self.assertEqual((config["material"]["keyAlias"], config["material"]["signAlg"]),
+                         ("followapp", "SHA256withECDSA"))
+
+
+if __name__ == "__main__":
+    unittest.main()
