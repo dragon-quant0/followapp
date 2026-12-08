@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="ui-token" content="__UI_TOKEN__">
+<title>followapp admin</title>
+<link rel="stylesheet" href="/static/admin.css">
+<script type="module" src="/static/js/main.js"></script>
+</head>
+<body>
+<header>
+  <strong>followapp admin</strong>
+  <nav>
+    <button data-tab="signals" class="active">Signals</button>
+    <button data-tab="users">Users</button>
+    <button data-tab="partners">Partners</button>
+    <button data-tab="plans">Plans &amp; payment</button>
+    <button data-tab="orders">Orders<span id="orders-badge"></span></button>
+    <button data-tab="reports">Reports</button>
+    <button data-tab="keys">API keys</button>
+    <button data-tab="backup">Backup</button>
+  </nav>
+  <span id="status">…</span>
+</header>
+<main>
+  <section id="signals" class="active">
+    <div class="cols">
+      <div class="card">
+        <h3>Watch pool (expires automatically)</h3>
+        <form id="watch-form">
+          <label class="search">Add stock: code or pinyin initials, Enter picks
+            <input id="watch-search" placeholder="gzmt / 600519 / cybetf" autocomplete="off">
+            <div class="suggest" id="watch-suggest"></div></label>
+          <table style="flex: 1 1 100%"><tbody id="watch-items"><tr><td class="muted">no stock added yet</td></tr></tbody></table>
+          <label>Days <input name="days" type="number" min="1" max="60" value="5"></label>
+          <label>Strategy <input name="strategy"></label>
+          <button type="submit">Publish watch list</button>
+        </form>
+      </div>
+      <div class="card">
+        <h3>Follow / exit ticket</h3>
+        <form id="trade-form">
+          <label class="search">Stock: code or pinyin initials
+            <input id="trade-search" placeholder="gzmt / 600519" autocomplete="off">
+            <div class="suggest" id="trade-suggest"></div></label>
+          <div class="picked" id="trade-picked" style="flex: 1 1 100%">no stock picked</div>
+          <input type="hidden" name="code"><input type="hidden" name="name">
+          <label>Action <select name="action">
+            <option value="follow">follow (open)</option><option value="add">add</option>
+            <option value="reduce">reduce</option><option value="clear">clear (sell all)</option>
+          </select></label>
+          <label>Target position % <input name="position_pct" type="number" step="0.1" min="0" max="100" value="10"></label>
+          <label>Price <input name="price_ref" type="number" step="0.001" min="0" placeholder="live price"></label>
+          <label>Strategy <input name="strategy"></label>
+          <label>Note <input name="note"></label>
+          <button type="submit">Publish</button>
+        </form>
+        <div id="preview" class="muted"></div>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Open positions</h3>
+      <table><thead><tr><th>Stock</th><th>Position</th><th>Avg entry</th><th>Opened</th><th></th></tr></thead>
+      <tbody id="position-rows"></tbody></table>
+    </div>
+    <div class="card">
+      <h3>Recent signals</h3>
+      <table><thead><tr><th>#</th><th>Time</th><th>Type</th><th>Stock</th><th>Position</th><th>Price</th><th>Result</th><th>Note</th><th></th></tr></thead>
+      <tbody id="signal-rows"></tbody></table>
+    </div>
+  </section>
+
+  <section id="users">
+    <div class="card">
+      <h3>Add a member</h3>
+      <p class="muted">Members also register themselves in the app (a trial); set their tier, expiry and devices in the table below.</p>
+      <form id="user-form">
+        <label>Phone <input name="phone"></label>
+        <label>Email <input name="email" type="email"></label>
+        <label>Name <input name="name"></label>
+        <label>Password <input name="password" required minlength="6"></label>
+        <label>Tier <select name="tier" id="tier-select"></select></label>
+        <label>Months <input name="months" type="number" min="1" max="120" placeholder="tier default"></label>
+        <label>or paid until <input name="paid_until" type="date"></label>
+        <label>Amount <input name="amount" type="number" step="0.01" min="0" value="0"></label>
+        <label>Start <input name="start_on" type="date"></label>
+        <label>Referred by <select name="referred_by" id="partner-select"></select></label>
+        <label>Devices (0 = any) <input name="device_limit" type="number" min="0" max="20" placeholder="tier default"></label>
+        <label>Address <input name="address" size="24"></label>
+        <label>Note <input name="note"></label>
+        <button type="submit">Add</button>
+      </form>
+    </div>
+    <div class="card">
+      <h3>Members</h3>
+      <table><thead><tr><th>#</th><th>Account</th><th>Name</th><th>Tier</th><th>Status</th><th>Paid until</th><th>Devices</th><th>Access</th><th>Onboarded</th><th>Referral</th><th></th></tr></thead>
+      <tbody id="user-rows"></tbody></table>
+    </div>
+  </section>
+
+  <section id="partners">
+    <div class="card">
+      <h3>Add a partner</h3>
+      <form id="partner-form">
+        <label>Name <input name="name" required></label>
+        <label>Kind <select name="kind"><option value="customer">customer (existing member)</option><option value="team">team</option><option value="platform">platform</option></select></label>
+        <label>Member id <input name="user_id" type="number" min="1"></label>
+        <label>Commission % <input name="commission_pct" type="number" step="0.1" min="0" max="100" value="10"></label>
+        <label>Contact <input name="contact"></label>
+        <label>Note <input name="note"></label>
+        <button type="submit">Add</button>
+      </form>
+    </div>
+    <div class="card">
+      <h3>Partners</h3>
+      <table><thead><tr><th>#</th><th>Name</th><th>Kind</th><th>Member</th><th>Commission</th><th>Contact</th><th>Note</th><th></th></tr></thead>
+      <tbody id="partner-rows"></tbody></table>
+    </div>
+  </section>
+
+  <section id="plans">
+    <div class="card">
+      <h3>Trial, devices and payment</h3>
+      <p class="muted">What the app shows a member who wants to buy or renew. Members pay you directly (a payment QR code or the instructions below), then file an order in the app; you confirm it under Orders once the money arrived.</p>
+      <form id="settings-form">
+        <label>Trial days <input name="trial_days" type="number" min="1" max="365" required></label>
+        <label>Phone changes / 30 days (0 = only you unbind) <input name="device_swaps_per_month" type="number" min="0" max="30" required></label>
+        <label>Paying members at most (0 = no limit) <input name="member_capacity" type="number" min="0" max="100000" required></label>
+        <label>Hours to confirm an order, tickets meanwhile (0 = none) <input name="order_grace_hours" type="number" min="0" max="72" required></label>
+        <label>Contact <input name="contact" size="32" placeholder="WeChat: ..."></label>
+        <label style="flex: 1 1 100%">How to pay <textarea name="payment_note" rows="3" placeholder="扫码付款，备注账号；付款后在 app 里提交订单"></textarea></label>
+        <label>Payment QR code (PNG / JPEG, under 300 KB) <input id="qr-file" type="file" accept="image/png,image/jpeg"></label>
+        <div><img id="qr-preview" class="qr" alt="" hidden><button type="button" id="qr-remove" class="act" hidden>remove QR code</button></div>
+        <button type="submit">Save</button>
+      </form>
+    </div>
+    <div class="card">
+      <h3>Plans</h3>
+      <p class="muted">A plan is on sale in the app once enabled. An order keeps the price and term it was filed with.</p>
+      <table><thead><tr><th>Tier</th><th>Label</th><th>Price</th><th>Months</th><th>Devices (0 = any)</th><th>On sale</th><th>Note for members</th><th>Sort</th><th></th></tr></thead>
+      <tbody id="plan-rows"></tbody></table>
+    </div>
+  </section>
+
+  <section id="orders">
+    <div class="card">
+      <h3>Orders</h3>
+      <form id="orders-filter"><label>Show <select name="status"><option value="pending">pending</option><option value="">all</option></select></label></form>
+      <table><thead><tr><th>#</th><th>Filed</th><th>Member</th><th>Plan</th><th>Price</th><th>Member's note</th><th>Status</th><th></th></tr></thead>
+      <tbody id="order-rows"></tbody></table>
+    </div>
+  </section>
+
+  <section id="reports">
+    <div class="card">
+      <h3>Revenue per month</h3>
+      <p class="muted">The payments recorded: opening a membership, renewals and confirmed orders (trials count nothing), by the day they were paid. New: members who paid for the first time.</p>
+      <form id="reports-form">
+        <label>Months <select name="months"><option>6</option><option selected>12</option><option>24</option></select></label>
+        <button type="button" id="report-csv">Summary CSV</button>
+        <label>Payments of <select name="detail_month" id="report-month"></select></label>
+        <button type="button" id="payments-csv">Payments CSV</button>
+      </form>
+      <table><thead id="report-head"></thead><tbody id="report-rows"></tbody></table>
+    </div>
+  </section>
+
+  <section id="keys">
+    <div class="card">
+      <h3>New API key</h3>
+      <p class="muted">publish: the quant system publishes tickets (nothing else). member: a reseller's own systems read the signals without a device. admin: everything the admin token does. A key is shown once.</p>
+      <form id="key-form">
+        <label>Name <input name="name" required placeholder="quant / shop-a"></label>
+        <label>Scope <select name="scope"><option value="publish">publish</option><option value="member">member (reseller)</option><option value="admin">admin</option></select></label>
+        <label>Reseller id <input name="user_id" type="number" min="1"></label>
+        <button type="submit">Create</button>
+      </form>
+    </div>
+    <div class="card">
+      <h3>Keys</h3>
+      <table><thead><tr><th>#</th><th>Name</th><th>Scope</th><th>Reseller</th><th>Prefix</th><th>Created</th><th>Last used</th><th></th></tr></thead>
+      <tbody id="key-rows"></tbody></table>
+    </div>
+  </section>
+
+  <section id="backup">
+    <div class="card">
+      <h3>Backup</h3>
+      <p id="backup-info">…</p>
+      <button id="backup-now">Back up now</button>
+      <p class="muted">The local backup is refreshed after every change. If the server is lost, start a new one with the same FOLLOWAPP_SECRET and run <code>followapp-admin restore</code> from the command line.</p>
+    </div>
+  </section>
+</main>
+<div id="modal"><div class="box"><div id="modal-body"></div><p><button id="modal-close">Close</button></p></div></div>
+<div id="toast"></div>
+</body>
+</html>

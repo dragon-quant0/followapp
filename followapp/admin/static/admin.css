@@ -1,0 +1,32 @@
+/* The console's look; markup in index.html, behaviour in js/. */
+body { font-family: -apple-system, "Segoe UI", sans-serif; margin: 0; background: #f5f6f8; color: #222; }
+header { background: #1f2d3d; color: #fff; padding: 12px 20px; display: flex; gap: 24px; align-items: center; }
+header nav button { background: none; border: 0; color: #cfd8e3; font-size: 15px; cursor: pointer; }
+header nav button.active { color: #fff; font-weight: 600; }
+#status { margin-left: auto; font-size: 13px; }
+main { padding: 20px; max-width: 1300px; margin: auto; }
+section { display: none; } section.active { display: block; }
+.card { background: #fff; border-radius: 8px; padding: 16px; margin-bottom: 16px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+.cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #eee; vertical-align: top; }
+form { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; }
+label { display: flex; flex-direction: column; font-size: 12px; color: #555; }
+input, select, textarea { padding: 5px 6px; font-size: 14px; }
+button.act { padding: 3px 7px; margin: 0 4px 2px 0; cursor: pointer; }
+.up { color: #cf222e; } .down { color: #1a7f37; } .ok { color: #1a7f37; } .bad { color: #cf222e; } .muted { color: #888; }
+#preview { font-size: 13px; margin-top: 6px; }
+.search { position: relative; }
+.search input { width: 260px; }
+.suggest { position: absolute; top: 100%; left: 0; min-width: 360px; background: #fff; border: 1px solid #ccd; z-index: 5; display: none; max-height: 300px; overflow: auto; font-size: 14px; }
+.suggest div { padding: 5px 8px; cursor: pointer; white-space: nowrap; }
+.suggest div.active, .suggest div:hover { background: #eaf1ff; }
+.picked { font-size: 15px; font-weight: 600; padding: 4px 0; }
+#toast { position: fixed; bottom: 20px; right: 20px; background: #333; color: #fff; padding: 10px 14px; border-radius: 6px; display: none; max-width: 520px; z-index: 10; }
+#modal { position: fixed; inset: 0; background: rgba(0,0,0,.35); display: none; align-items: center; justify-content: center; }
+#modal .box { background: #fff; border-radius: 8px; padding: 16px; max-width: 900px; max-height: 80vh; overflow: auto; min-width: 480px; }
+.qr { max-width: 180px; max-height: 180px; border: 1px solid #ddd; display: block; margin: 6px 0; }
+.bar { display: inline-block; height: 10px; background: #1f6feb; vertical-align: middle; margin-right: 6px; }
+tr.overdue td { background: #fff1f0; }
+.badge { background: #cf222e; color: #fff; border-radius: 9px; padding: 0 6px; font-size: 12px; margin-left: 4px; }
+table input[type=number] { width: 90px; }
