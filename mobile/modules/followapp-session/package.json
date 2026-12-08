@@ -1,0 +1,6 @@
+{
+  "name": "followapp-session",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Android foreground service of the trading session and the tickets' system notifications"
+}
