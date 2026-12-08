@@ -1,0 +1,299 @@
+# The app for Android, iOS and HarmonyOS from the one Expo project in mobile/
+# (docs/ci.md). Android and HarmonyOS build in Linux containers; iOS needs
+# Apple's toolchain, which runs only on macOS, so it builds on a macOS runner.
+# A v* tag also publishes the APK as a GitHub release.
+#
+# Repository variables: FOLLOW_SERVERS (the servers the app talks to),
+# APP_VERSION. Secrets (each optional; without it the build is unsigned or
+# signed with a throwaway key, and says so):
+#   ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_PASSWORD (the alias is the variable
+#     ANDROID_KEY_ALIAS, default followapp: a secret value is masked in every log line)
+#   IOS_CERTIFICATE_P12_BASE64, IOS_CERTIFICATE_PASSWORD, IOS_PROFILE_BASE64, IOS_TEAM_ID
+#   HARMONY_TOOLS_URL, HARMONY_TOOLS_SHA256: Huawei's Command Line Tools for Linux (the zip from
+#     developer.huawei.com, which needs a login, kept somewhere private); without them CI uses a
+#     third party's copy on GitHub, pinned by its hash below
+#   HARMONY_SIGNING_BASE64: a zip of the signing material and signing.json (docs/ci.md)
+#   JPUSH_APP_KEY
+name: apps
+
+on:
+  push:
+    branches: [main]
+    paths: [mobile/**, .github/workflows/apps.yml]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apps-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FOLLOW_SERVERS: ${{ vars.FOLLOW_SERVERS || 'https://test-api.dragon-quant0.site' }}
+  APP_VERSION: ${{ vars.APP_VERSION || '0.3.0' }}
+  APP_BUILD: ${{ github.run_number }}
+  JPUSH_APP_KEY: ${{ secrets.JPUSH_APP_KEY }}
+  CI: "1"
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    # Android SDK 36, build tools 36.0.0, NDK 27.1.12297006, JDK 17, Node 22: react-native 0.83's.
+    container: reactnativecommunity/react-native-android:v20.1
+    timeout-minutes: 60
+    defaults:
+      run:
+        # bash -eo pipefail: a failing command in a pipe fails the step (a job's
+        # defaults replace the workflow's, so each job sets it)
+        shell: bash
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ hashFiles('mobile/package-lock.json') }}
+          restore-keys: gradle-
+      - run: npm ci
+      - run: npx expo prebuild --platform android --no-install
+      - name: Signing key
+        id: key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ vars.ANDROID_KEY_ALIAS || 'followapp' }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE" ]; then
+            echo "::warning::no ANDROID_KEYSTORE_BASE64: the APK is signed with the debug key and cannot update a release build"
+            exit 0
+          fi
+          printf '%s' "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/release.jks"
+          {
+            echo "args=-Pandroid.injected.signing.store.file=$RUNNER_TEMP/release.jks -Pandroid.injected.signing.store.password=$STORE_PASSWORD -Pandroid.injected.signing.key.alias=$KEY_ALIAS -Pandroid.injected.signing.key.password=$KEY_PASSWORD"
+          } >> "$GITHUB_OUTPUT"
+      - name: Build the APK
+        working-directory: mobile/android
+        env:
+          SIGNING: ${{ steps.key.outputs.args }}
+        run: ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a,armeabi-v7a $SIGNING
+      - run: |
+          mkdir -p ../dist
+          cp android/app/build/outputs/apk/release/app-release.apk "../dist/followapp-$APP_VERSION-$APP_BUILD.apk"
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)
+          "${tools}apksigner" verify --print-certs ../dist/*.apk | grep -E "Signer #1 certificate (DN|SHA-256)"
+          sha256sum ../dist/*.apk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-apk
+          path: dist/*.apk
+          if-no-files-found: error
+
+  release:
+    # A v* tag publishes the APK as a GitHub release: members install it directly
+    # (docs/distribution.md). A tag with a hyphen (v0.3.0-test.1) is a pre-release.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: android
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: android-apk
+          path: dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          apk=$(ls dist/*.apk)
+          prerelease=$([[ "$GITHUB_REF_NAME" == *-* ]] && echo --prerelease || true)
+          {
+            echo "Android APK, release-signed: install it on the phone (allow installing unknown apps once)."
+            echo
+            echo "- Server: \`$FOLLOW_SERVERS\`"
+            echo "- Version $APP_VERSION, build $APP_BUILD, commit ${GITHUB_SHA::7}"
+            echo "- SHA-256 \`$(sha256sum "$apk" | cut -d' ' -f1)\`"
+          } > notes.md
+          # shellcheck disable=SC2086
+          gh release create "$GITHUB_REF_NAME" "$apk" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
+            --notes-file notes.md $prerelease
+
+  ios:
+    # Expo SDK 55's Swift needs Xcode 26 (macos-15 defaults to 16.4: ExpoModulesCore does not compile)
+    runs-on: macos-26
+    timeout-minutes: 90
+    defaults:
+      run:
+        # bash -eo pipefail: a failing command in a pipe fails the step (a job's
+        # defaults replace the workflow's, so each job sets it)
+        shell: bash
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - run: xcodebuild -version
+      - run: npm ci
+      - run: npx expo prebuild --platform ios --no-install
+      - run: pod install
+        working-directory: mobile/ios
+      - name: Build for the simulator (unsigned)
+        working-directory: mobile/ios
+        run: |
+          xcodebuild -workspace app.xcworkspace -scheme app -configuration Release -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath build CODE_SIGNING_ALLOWED=NO build \
+            > "$RUNNER_TEMP/xcodebuild.log" 2>&1 || {
+            grep -nE "(error|fatal error):|The following build commands failed" -A3 "$RUNNER_TEMP/xcodebuild.log" | head -n 80
+            tail -n 40 "$RUNNER_TEMP/xcodebuild.log"
+            exit 1
+          }
+          app=build/Build/Products/Release-iphonesimulator/app.app
+          test -f "$app/Info.plist" && test -f "$app/main.jsbundle"
+          mkdir -p ../../dist
+          (cd "$(dirname "$app")" && zip -qry "$GITHUB_WORKSPACE/dist/followapp-$APP_VERSION-$APP_BUILD-simulator.app.zip" app.app)
+      - name: Ad Hoc IPA (with the signing secrets)
+        working-directory: mobile/ios
+        env:
+          P12: ${{ secrets.IOS_CERTIFICATE_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          PROFILE: ${{ secrets.IOS_PROFILE_BASE64 }}
+          TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+        run: |
+          if [ -z "$P12" ] || [ -z "$PROFILE" ] || [ -z "$TEAM_ID" ]; then
+            echo "::notice::no iOS signing secrets: only the simulator build (an iPhone installs an Ad Hoc build, docs/distribution.md)"
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/build.keychain-db" password=$(uuidgen)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          printf '%s' "$P12" | base64 -d > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+          printf '%s' "$PROFILE" | base64 -d > "$RUNNER_TEMP/profile.mobileprovision"
+          uuid=$(security cms -D -i "$RUNNER_TEMP/profile.mobileprovision" | plutil -extract UUID raw -)
+          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+          cp "$RUNNER_TEMP/profile.mobileprovision" ~/Library/MobileDevice/Provisioning\ Profiles/"$uuid".mobileprovision
+          xcodebuild -workspace app.xcworkspace -scheme app -configuration Release -sdk iphoneos -archivePath build/app.xcarchive \
+            DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="Apple Distribution" PROVISIONING_PROFILE="$uuid" archive \
+            > "$RUNNER_TEMP/xcodebuild.log" 2>&1 || { grep -nE "(error|fatal error):" -A3 "$RUNNER_TEMP/xcodebuild.log" | head -n 80; exit 1; }
+          cat > "$RUNNER_TEMP/export.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>release-testing</string>
+            <key>teamID</key><string>$TEAM_ID</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>provisioningProfiles</key><dict><key>site.dragonquant0.followapp</key><string>$uuid</string></dict>
+          </dict></plist>
+          EOF
+          xcodebuild -exportArchive -archivePath build/app.xcarchive -exportOptionsPlist "$RUNNER_TEMP/export.plist" -exportPath build/ipa
+          cp build/ipa/*.ipa "$GITHUB_WORKSPACE/dist/followapp-$APP_VERSION-$APP_BUILD-adhoc.ipa"
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: ios-build-log
+          path: ${{ runner.temp }}/xcodebuild.log
+      - run: shasum -a 256 "$GITHUB_WORKSPACE"/dist/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ios
+          path: dist/*
+          if-no-files-found: error
+
+  harmony:
+    runs-on: ubuntu-24.04
+    container: node:22-bookworm
+    timeout-minutes: 60
+    env:
+      # The mirror's Command Line Tools 6.1.1.280 = HarmonyOS 6.1.1, API 24: expo-harmony's
+      # targetSdkVersion. Huawei's own zip (HARMONY_TOOLS_URL) is whichever make harmony-tools set.
+      HARMONY_TOOLS_VERSION: 6.1.1.280
+      HARMONY_TOOLS_MIRROR_SHA256: 3d37eb5a3a81358a9731c35265f4f29d8ecf1028b0bbbb777f2928cd6990aa83
+    defaults:
+      run:
+        # bash -eo pipefail: a failing command in a pipe fails the step (a job's
+        # defaults replace the workflow's, so each job sets it)
+        shell: bash
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v7
+      - name: Packages (Java for the HAP packing tool, libGL for texture compression)
+        run: apt-get update -q && apt-get install -yq --no-install-recommends unzip openjdk-17-jre-headless libgl1 >/dev/null
+      - run: npm ci
+      - uses: actions/cache@v6
+        id: tools-cache
+        with:
+          path: ~/huawei
+          key: harmony-tools-${{ env.HARMONY_TOOLS_VERSION }}-${{ secrets.HARMONY_TOOLS_SHA256 }}
+      - name: Huawei Command Line Tools
+        if: steps.tools-cache.outputs.cache-hit != 'true'
+        env:
+          URL: ${{ secrets.HARMONY_TOOLS_URL }}
+          SHA256: ${{ secrets.HARMONY_TOOLS_SHA256 }}
+        run: |
+          mkdir -p ~/huawei
+          cd "$RUNNER_TEMP"
+          if [ -n "$URL" ]; then
+            curl -fsSL --retry 3 -o tools.zip "$URL"
+            echo "$SHA256  tools.zip" | sha256sum -c -
+            unzip -q tools.zip -d ~/huawei -x 'command-line-tools/codelinter/*'
+            rm tools.zip
+          else
+            # A third party's copy of Huawei's tools for Linux (github.com/ErBWs/ohos-sdk), at the
+            # SDK level expo-harmony targets, checked against the hash pinned in this file (docs/ci.md).
+            base=https://github.com/ErBWs/ohos-sdk/releases/download/$HARMONY_TOOLS_VERSION/ohos-sdk-linux-amd64.tar.gz
+            curl -fsSL --retry 3 -o tools.aa "$base.aa"
+            curl -fsSL --retry 3 -o tools.ab "$base.ab"
+            cat tools.aa tools.ab > tools.tgz && rm tools.aa tools.ab
+            echo "$HARMONY_TOOLS_MIRROR_SHA256  tools.tgz" | sha256sum -c -
+            tar -xzf tools.tgz -C ~/huawei --exclude 'command-line-tools/codelinter'
+            rm tools.tgz
+          fi
+          du -sh ~/huawei
+      - name: Tools on PATH
+        run: |
+          # hvigor refuses to start without a user .npmrc naming the registries it resolves from
+          printf 'registry=https://registry.npmjs.org/\n@ohos:registry=https://repo.harmonyos.com/npm/\n' > ~/.npmrc
+          root=$(cd ~/huawei/command-line-tools && pwd)
+          test -x "$root/bin/hvigorw" && test -x "$root/bin/ohpm"
+          echo "$root/bin" >> "$GITHUB_PATH"
+          echo "DEVECO_SDK_HOME=$root/sdk" >> "$GITHUB_ENV"
+      - name: Signing material
+        env:
+          SIGNING: ${{ secrets.HARMONY_SIGNING_BASE64 }}
+        run: |
+          if [ -z "$SIGNING" ]; then
+            echo "::notice::no HARMONY_SIGNING_BASE64: the HAP is unsigned (a device installs only a signed one, docs/distribution.md)"
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/harmony-signing"
+          printf '%s' "$SIGNING" | base64 -d > "$RUNNER_TEMP/signing.zip"
+          unzip -q "$RUNNER_TEMP/signing.zip" -d "$RUNNER_TEMP/harmony-signing"
+          echo "EXPO_HARMONY_SIGNING_CONFIG_FILE=$RUNNER_TEMP/harmony-signing/signing.json" >> "$GITHUB_ENV"
+      - name: expo-harmony doctor (reports; the build decides)
+        run: npx expo-harmony doctor || echo "::warning::expo-harmony doctor reported errors"
+      - name: Build the HAP
+        run: |
+          npx expo-harmony build --variant release --sync
+          mkdir -p ../dist
+          find harmony -name '*.hap' -path '*outputs*' -exec cp {} "../dist/" \;
+          for f in ../dist/*.hap; do mv "$f" "../dist/followapp-$APP_VERSION-$APP_BUILD-$(basename "$f")"; done
+          sha256sum ../dist/*.hap
+      - uses: actions/upload-artifact@v7
+        with:
+          name: harmony-hap
+          path: dist/*.hap
+          if-no-files-found: error
