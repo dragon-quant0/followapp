@@ -1,0 +1,4 @@
+# /etc/caddy/Caddyfile: HTTPS certificate and WebSocket proxying are automatic.
+follow.example.com {
+    reverse_proxy 127.0.0.1:8800
+}
