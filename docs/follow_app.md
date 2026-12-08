@@ -1,0 +1,251 @@
+# 10. Follow-Trade Signal App (MVP, unverified on devices)
+
+> Code: this repository (moved from `quant/app/` on 2026-12-08; section numbers kept).
+> Status: server, admin console, accounts and backups are covered by tests (`tests/`, 93 tests) and by the network test against a real server (docs/cloud.md); the mobile app is type-checked, its core unit-tested (9 tests), and built by CI for all three systems (a signed Android APK, an iOS simulator build, an unsigned HarmonyOS HAP; docs/ci.md), but it has not been run on a phone yet. The WeChat mini program was removed on 2026-12-08 (§10.11, docs/delivery.md).
+
+## Contents
+
+- [10.1 Purpose and Compliance](#101-purpose-and-compliance)
+- [10.2 Architecture](#102-architecture)
+- [10.3 Membership](#103-membership)
+- [10.4 Signals](#104-signals)
+- [10.5 Delivery: WebSocket and JPush](#105-delivery-websocket-and-jpush)
+- [10.6 API](#106-api)
+- [10.7 Backup at Minimum Cost](#107-backup-at-minimum-cost)
+- [10.8 Build, Deploy and Release (`app/Makefile`)](#108-build-deploy-and-release-appmakefile)
+- [10.9 Admin Console](#109-admin-console)
+- [10.10 Mobile App](#1010-mobile-app)
+- [10.11 WeChat Mini Program (removed)](#1011-wechat-mini-program)
+- [10.12 Automation from Strategy Code](#1012-automation-from-strategy-code)
+- [10.13 Limitations and Next Steps](#1013-limitations-and-next-steps)
+
+---
+
+<a id="101-purpose-and-compliance"></a>
+## 10.1 Purpose and Compliance
+
+Tell paying members which stocks enter the watch pool, when to follow (open / add) and when to exit (reduce / clear), with the result of each exit. Today the admin enters the signals; later strategy code publishes them through the same API.
+
+**Compliance**: in mainland China, giving paid buy/sell recommendations on individual securities is securities investment advisory business and requires a CSRC licence. Operating the service is the owner's responsibility; the app shows a "not investment advice" disclaimer, which does not replace a licence.
+
+<a id="102-architecture"></a>
+## 10.2 Architecture
+
+```mermaid
+flowchart LR
+    admin["Admin console (PC)\nweb UI + CLI + Python API"]
+    mirror[("Local backup mirror\nlatest.json + history")]
+    server["followapp server\nFastAPI + SQLite"]
+    jpush["JPush\n(APNs + Android vendor channels)"]
+    phone["Mobile app\nReact Native + Expo"]
+    admin -- "HTTPS, admin token" --> server
+    admin -- "snapshot after every write" --> mirror
+    server -- "WebSocket (app open)" --> phone
+    server -- "REST v3 push" --> jpush -- "system notification (app closed)" --> phone
+    phone -- "HTTPS, token bound to the device" --> server
+```
+
+| Component | Code | Runs on |
+|---|---|---|
+| Server | `followapp/server/` (`followapp-server`) | one small VPS behind HTTPS |
+| Admin console | `followapp/admin/` (`followapp-admin`) | the owner's PC |
+| Domain rules | `followapp/memberships.py`, `followapp/positions.py` | shared |
+| Wire format | `followapp/schemas.py`, mirrored in `mobile/src/core/types.ts` | |
+| Mobile app | `mobile/` | Android / iOS / HarmonyOS |
+
+<a id="103-membership"></a>
+## 10.3 Membership
+
+Tiers (`followapp/memberships.py`). The trader (the admin) sets each member's tier, expiry (`paid_until`) and device limit in the console or the API; the tier only gives the defaults:
+
+| Tier (`tier`) | Label | Expires | Devices (default) | Default term when the admin opens it |
+|---|---|---|---|---|
+| `trial` | 尝鲜用户 | yes | 1 | what registration in the app gives: `FOLLOWAPP_TRIAL_DAYS` (30) |
+| `mid` | 中端用户 | yes | 1 | 3 months |
+| `high` | 高端用户 | yes | 1 | 12 months |
+| `vip` | 尊享用户 | yes | 1 | 12 months |
+| `vvip` | 至尊用户 | never | 1 | lifetime |
+| `reseller` | 中间商 | yes | any number (0) | 12 months |
+
+- **Accounts**: a phone number or an email address (or both), with a password. Members register themselves in the app with a verification code (email through Tencent Cloud SES, SMS through Aliyun's 短信认证) and get a trial bound to that phone; one trial per device. After the trial they contact the trader (`FOLLOWAPP_CONTACT`, shown in the app), who sets the tier, the expiry and the device limit. The admin can also open accounts directly. Members log in with the password or with a code sent to their phone or email (验证码登录); password reset by code logs the account out everywhere.
+- **Entitlement**: `status == active` and (`vvip` or `paid_until >= today`, Asia/Shanghai). Expired or paused members can log in and see their status but get no signals.
+- **Terms and payments**: opening a membership records a payment (`trial` / `subscription` / `lifetime`); `months` or `paid_until` set the expiry (the tier's default otherwise); `renew` extends from the later of today and the current expiry and records a `renewal` payment. Moving to `vvip` makes the membership lifetime; leaving it needs an explicit `paid_until`.
+- **One phone per member, traceable**: an account binds at most `device_limit` devices (default 1; 0 is any number, the reseller default). Logging in from another device is refused until the admin unbinds the old one; unbinding logs that device out immediately (tokens are bound to the device). Lowering the limit keeps the most recently used devices; moving a member out of `reseller` sets the limit back to 1. Every admin action, login, failed login, registration, code sent, device binding and refused device is written to the audit trail with time and IP.
+- **Resellers** sell the signals on: any number of devices, and a member API key for their own systems (`/api/*` and `/ws` without a device, docs/security.md).
+- **On-site service**: members carry an address and the date of the on-site installation (`onboarded_on`).
+- **Partners**: old customers (must already be a member), teams and platforms with an individually negotiated commission percentage. Members record who referred them; the partner report sums the referred members' payments in a period and the commission due.
+
+<a id="104-signals"></a>
+## 10.4 Signals
+
+| Category | Actions | Content |
+|---|---|---|
+| Watch ticket (监控票) | `watch` | several stocks published as one batch; each expires `days` later at 15:00 and disappears from the watch pool by itself; a later follow ticket on the same stock marks it as followed |
+| Follow ticket (跟仓票) | `follow`, `add` | target position (% of the account) and entry price |
+| Exit ticket (出仓票) | `reduce`, `clear` | exit price; the server adds the average entry price, the change in % and the holding days |
+
+**Less typing.** A stock is picked by code (`600519`, `sh600519`, `600519.SH` all become `600519.XSHG`), by pinyin initials (`gzmt`) or by name, like the search box of a broker app. The price and the name may be left out: the server fills them from the real-time quote at publish time (follow / add: entry price, reduce / clear: exit price, watch: the price when the stock entered the pool). Without a quote (data source down, unknown code) a trade ticket is refused with "enter the price"; watch items are published without a price.
+
+**Market data.** `followapp/server/market.py` uses Tencent's public web endpoints: `smartbox.gtimg.cn` for the lookup and `qt.gtimg.cn` for quotes. They are free and need no key, but they are not an official API and may change or rate-limit without notice; every failure degrades to "no quote" and never blocks publishing a typed price. Quotes are cached for `FOLLOWAPP_QUOTE_TTL_SECONDS` (10 s), so any number of phones polling costs one upstream request per period. The lookup does not index Beijing Stock Exchange stocks; a full BSE code (`920019`) is still found through its quote. `FOLLOWAPP_QUOTES=0` turns market data off.
+
+The server rebuilds the open positions by replaying the non-retracted follow / add / reduce / clear tickets of each stock (adds update the average entry price). A ticket that does not fit the position is refused: follow on a stock already held, add that does not raise the position, reduce that does not lower it, exit on a stock not held. Members see the open positions in the app. `client_id` makes publishing idempotent; a retracted ticket is announced to the members and drops out of the position.
+
+<a id="105-delivery-websocket-and-jpush"></a>
+## 10.5 Delivery: WebSocket and JPush
+
+- **WebSocket** reaches the app only while it is open in the foreground. As soon as the phone is locked or the app is in the background, iOS and Android suspend it and close its connections, so a WebSocket alone misses every signal sent while the app is not on screen.
+- **System notifications** (lock screen, notification shade, sound) for a closed app can only come through the operating system's push service: APNs on iOS, and on Android in mainland China each vendor's own service (Huawei, Honor, Xiaomi, OPPO, vivo, Meizu) because Google FCM is unavailable.
+- **JPush (极光推送)** is an aggregator: the server sends one request and JPush routes it to APNs and to the vendor channels. The alternative is integrating every vendor SDK and APNs directly. So the phone's notification service is exactly what JPush feeds; in-app alerts while the app is open come from the WebSocket.
+- **What it depends on**: the Android vendor channels (some need an enterprise account and a store listing), the vendors' message classes (tickets go out as system messages, `classification: 1`; operational messages are capped at a few a day), JPush's plan (the free one sends at most 30% of a push through the vendor channels) and, for iPhones, the Apple Developer Program. Details, and why the mini program and a browser extension cannot deliver dense signals: docs/delivery.md. Alternatives to JPush: Getui (个推), Umeng U-Push.
+- Without JPush credentials the server simply skips the push step and the app works with the WebSocket only.
+
+**Phones that are off.** A push carries a time to live (`time_to_live`): JPush keeps it for an offline device until then and drops it afterwards. Follow / exit / retract notifications live `FOLLOWAPP_PUSH_TTL_TRADE_SECONDS` (default 6 hours, roughly one session), watch notifications until the batch expires, at most one day. The vendor channels apply their own limits on top, and APNs keeps only the latest notification per app for an offline iPhone. Every notification text ends with its publish time, e.g. `（11-05 10:02 发布）`, so a late one is recognisable.
+
+Notifications are only a reminder; the server is the record. When a member who has been offline for a long time opens the app:
+
+1. Expired notifications never arrive; ones still inside their time to live may show up when the phone reconnects, each with its publish time.
+2. The app loads all tickets and the open positions from the server (also after every WebSocket reconnect) and marks the ones newer than the last seen ticket as unread; nothing is lost.
+3. Watch items past their expiry are gone from the watch pool; exits that happened meanwhile show their result.
+4. The login token is valid for `FOLLOWAPP_TOKEN_TTL_DAYS` (30 days). After that the member logs in again on the same, still bound, device; membership expiry is checked on every request.
+
+<a id="106-api"></a>
+## 10.6 API
+
+| Endpoint | Who | Purpose |
+|---|---|---|
+| `GET /api/config` | app (no login) | which registration channels work, the trial days, the trader's contact |
+| `POST /api/codes` | app (no login) | a verification code for `register`, `reset` or `login` to an email or a mainland mobile number (`login`: 404 `account_not_found` without an account) (409 `account_exists`; 429 `too_soon` with `retry_after`, `daily_limit`; 403 `channel_disabled`; a reset for an unknown account answers the same and sends nothing) |
+| `POST /api/register` | app (no login) | account + code + password + device → a trial account bound to the device and its token (400 `code_invalid` / `code_expired`, 409 `trial_used` / `account_exists`) |
+| `POST /api/login/code` | app (no login) | account + login code + device → token, instead of the password; the device is bound like a password login |
+| `PUT /api/login-key`, `DELETE /api/login-key` | app | a login key for this device (fingerprint login), shown once; a new one replaces the old; delete ends it |
+| `POST /api/login/key` | app (no login) | account + login key + device → token; only on the device the key was made on while it is bound (401 `login_key_invalid`; failures count towards the lockout) |
+| `POST /api/password/reset` | app (no login) | account + code + new password; logs out every device |
+| `POST /api/login` | app | phone or email + password + device id → token (409 `device_limit` on an unbound device; 5 failures lock the account for 15 minutes) |
+| `GET /api/me` | app | the member's account, tier and entitlement (no admin notes) |
+| `GET /api/signals?since_id=` | entitled app | all tickets, newest first |
+| `GET /api/watch` | entitled app | active watch pool |
+| `GET /api/positions` | entitled app | open follow positions |
+| `GET /api/quotes` | entitled app | real-time quotes of the active watch pool and the open positions (nothing else) |
+| `POST /api/signals/{id}/ack` | entitled app | "I have seen it" receipt |
+| `POST /api/devices` | app | register the JPush registration id of this device; returns the alias `u<id>` |
+| `WS /ws?token=` | entitled app, member key | `hello`, `signal`, `signals` (watch batch), `retract`, `denied`, `pong` |
+| `/admin/users`, `/admin/users/{id}`, `/admin/users/{id}/renew`, `/admin/users/{id}/devices` | admin | members (tier, expiry, device limit, phone, email), renewals, device binding |
+| `/admin/keys`, `DELETE /admin/keys/{id}` | admin | API keys: `publish` (the quant system), `member` (a reseller), `admin`; the key is shown once |
+| `/admin/payments`, `/admin/audit` | admin | payment records, audit trail |
+| `/admin/partners`, `/admin/partners/{id}/report` | admin | partners and commissions |
+| `/admin/watch`, `/admin/signals`, `/admin/signals/{id}/retract`, `/admin/signals/{id}/acks`, `/admin/positions` | admin, publish key | tickets (price and name optional) |
+| `GET /admin/stocks?q=`, `GET /admin/quotes?codes=` | admin, publish key | stock lookup by code / pinyin initials / name with live prices; quotes for up to 100 codes |
+| `GET /admin/snapshot`, `POST /admin/restore` | admin | backup and restore |
+
+<a id="107-backup-at-minimum-cost"></a>
+## 10.7 Backup at Minimum Cost
+
+All membership and signal data is created through the admin console and is tiny, so the console is the backup:
+
+1. After every write the console pulls a full snapshot (all tables: members, devices, payments, partners, signals, audit) into its mirror directory (`~/.followapp/backup/latest.json` plus the last 200 revisions in `history/`). The server also keeps its own `latest.json` when `FOLLOWAPP_SNAPSHOT_DIR` is set.
+2. If the server is lost: start the server on any new machine with the **same** `FOLLOWAPP_SECRET` and admin token, then `followapp-admin --server <new url> restore`. Members, passwords, device bindings, terms and tickets come back with the same ids; issued tokens stay valid.
+3. The app is built with several server URLs (`FOLLOW_SERVERS=https://a,https://b`) and switches to the next one when a server does not answer.
+4. If the console sees a server revision older than its backup (the server was reset or replaced), it refuses to overwrite the backup and tells you to restore.
+
+Cost: one small VPS; optionally sync the mirror directory to Cloudflare R2 with rclone (`docs/09_home_data_node.md`). The mirror contains password hashes and member addresses: keep it private. App-written rows newer than the last snapshot (receipts, last-seen times, login audit) are the only thing a crash can lose.
+
+<a id="108-build-deploy-and-release-appmakefile"></a>
+## 10.8 Build, Deploy and Release (`Makefile`)
+
+`make help` lists the targets:
+
+| Target | What it does |
+|---|---|
+| `make test` | server/admin tests, the mobile type check and unit tests, the cloud tools' tests |
+| `make cloud-plan`, `cloud-up`, `cloud-test`, `cloud-down`, `cloud-cycle` | the hourly test VM on Tencent Cloud and the network test (docs/cloud.md) |
+| `make storage-plan`, `storage-up`, `storage-status` | the encrypted backup bucket and the CAM users (docs/cloud.md, docs/security.md) |
+| `make mail-up`, `make sms-up`, `make sms-test PHONE=...` | code mails through SES, SMS codes through Aliyun (docs/cloud.md) |
+| `make server`, `make admin`, `make backup` | local server, admin UI, manual backup (read `.env`) |
+| `make install-service DEPLOY_HOST=user@host` | first-time setup: systemd unit, `/etc/followapp.env` from the template (fill it in), Caddy example |
+| `make deploy-server DEPLOY_HOST=user@host` | run the tests, rsync the code, `uv sync --frozen`, restart, health check |
+| `make server-status`, `make server-logs` | systemd status / journal on the host |
+| `make mobile-dev` | Expo Go on the LAN (no JPush) |
+| `make android-apk` | local release APK (needs the Android SDK and `FOLLOW_SERVERS`); CI builds the APK, the iOS app and the HarmonyOS HAP (docs/ci.md) |
+| `make eas-preview` | EAS cloud build of an installable APK, e.g. for on-site installation |
+| `make eas-android`, `make eas-ios`, `make submit-android`, `make submit-ios` | store builds and uploads (Expo account; Apple developer account for iOS) |
+
+Deployment files: `deploy/followapp.service`, `deploy/followapp.env.example`, `deploy/Caddyfile.example`, `mobile/eas.json`. Build-time values for the app (`FOLLOW_SERVERS`, `FOLLOW_PINS`, `JPUSH_APP_KEY`, `JPUSH_CHANNEL`, `APP_ID`, `APP_VERSION`) go into CI variables and secrets or the local shell, never into the repo; the JPush Master Secret stays on the server only.
+
+<a id="109-admin-console"></a>
+## 10.9 Admin Console
+
+```bash
+uv sync
+export FOLLOWAPP_SERVER_URL=https://follow.example.com FOLLOWAPP_ADMIN_TOKEN=...
+uv run followapp-admin web                                   # http://127.0.0.1:8765/
+uv run followapp-admin users add --phone 13800000001 --password ****** --tier high --amount 12000
+uv run followapp-admin users renew 1 --months 12 --amount 10000
+uv run followapp-admin users add --email wang@example.com --password ****** --tier mid --months 3
+uv run followapp-admin users set 2 --tier vip --paid-until 2027-12-31 --devices 2   # after the trial
+uv run followapp-admin users set 3 --tier reseller            # any number of devices
+uv run followapp-admin users unbind 1                         # member changed phones
+uv run followapp-admin keys add quant --scope publish         # the quant system's key, shown once
+uv run followapp-admin keys add shop-a --scope member --user-id 3   # a reseller's own systems
+uv run followapp-admin keys list | revoke 1
+uv run followapp-admin backup-decrypt 080000Z-r7.json.gz.enc > snapshot.json   # a backup from COS
+uv run followapp-admin partners add --name 老客户 --kind customer --user-id 1 --commission 10
+uv run followapp-admin stock search gzmt                     # 600519.XSHG 贵州茅台 gzmt GP-A 1446.94 +0.03%
+uv run followapp-admin signal watch ndsd cybetfyfd:回踩前高 600519 --days 5   # STOCK[:NOTE]
+uv run followapp-admin signal follow gzmt 20                  # entry at the live price
+uv run followapp-admin signal clear 600519 --price 1680       # typed price → +12.00%, holding days
+uv run followapp-admin positions | backup | status | restore
+```
+
+A STOCK argument is a code or a pinyin abbreviation / name that matches exactly one stock; an ambiguous one (`cybetf` matches every ChiNext ETF) lists the candidates and publishes nothing.
+
+The web UI has Signals (search boxes with suggestions — type `gzmt` or `600519`, arrow keys + Enter — for the watch batch and the follow / exit ticket, live price, price field optional, exit change preview at the live price, open positions with one-click add / reduce / clear, recent tickets), Users (accounts by phone or email, members who registered in the app marked, tiers, expiry and device limit editable in place, renewals, status, devices, onboarding date, payments, audit trail), Partners (commission, report), API keys (create, shown once; revoke) and Backup tabs. It only listens on 127.0.0.1, keeps the admin token in the Python process, requires a per-start UI token and a localhost Host header on every request, and cannot reach snapshot / restore.
+
+Behind a corporate HTTP proxy, set `NO_PROXY=127.0.0.1,localhost` when the server runs on the same machine.
+
+<a id="1010-mobile-app"></a>
+## 10.10 Mobile App
+
+- One codebase for three systems: Expo SDK 55 with react-native 0.83 on Android and iOS, and expo-harmony with RNOH 0.84.1 (React Native for HarmonyOS) on HarmonyOS 5+; `metro.config.js` picks the React Native of each bundle, `Platform.OS === "harmony"` on HarmonyOS. `npm run prebuild:android` / `prebuild:ios` / `prebuild:harmony` generate the native projects (git-ignored), CI builds them (docs/ci.md). Getting the app onto phones without the stores: docs/distribution.md.
+- Screens: login with a phone number or an email (bound to the device), by code, or by fingerprint / face (below), registration with a code (a trial), password reset, home with two tabs — watch pool (time left, followed marker, live price, today's change and the change since the stock entered the pool) and 跟仓: one entry per trade, the follow ticket and its adds and reduces up to the clear (`src/core/trades.ts`), open ones first with the position, average entry, live price and floating change, closed ones with the result and the holding days — ticket detail with an "I have seen it" receipt (明细), account (tier, expiry or lifetime, renewal hint, fingerprint login, logout). Tapping a stock opens East Money's mobile quote page with its K-line (`wap.eastmoney.com/quote/stock/<market>.<code>.html`) in the browser. UI text is Chinese (`src/core/i18n.ts`).
+- Fingerprint login (指纹登录, 面容登录 on a Face ID iPhone; `expo-local-authentication`, on HarmonyOS its port `@expo-harmony/expo-local-authentication`): turned on in the account screen, or offered once after a password login. The server gives the bound device a login key (`PUT /api/login-key`), the app keeps it in the secure store, and after a logout or an expired token the phone's own fingerprint or face check unlocks it for `POST /api/login/key`. The password is never stored on the phone.
+- Icon: three rising red candles (`assets/icon.svg`, `assets/render.sh` makes the PNGs).
+- Delivery: WebSocket while open (heartbeat, reconnect with backoff, catch-up after every reconnect); JPush notifications while closed on Android and iOS; tapping a notification opens the ticket. HarmonyOS has no JPush module: the app gets tickets while open and catches up on open (Huawei Push Kit: not implemented yet).
+- Transport: HTTPS only; Android and iOS pin the servers to Let's Encrypt's root keys, HarmonyOS trusts no user-installed CA (`plugins/withNetworkSecurity.js`, docs/security.md).
+- Live prices: while the app is in the foreground it polls `GET /api/quotes` every 15 s during the session (weekdays 09:15-15:05 China time) and every 5 minutes otherwise, right away when it comes back to the foreground, and on pull-to-refresh. Prices are not pushed; a closed app does not poll.
+- Development: `make mobile-dev` runs in Expo Go without push. Release builds include the JPush native module via `expo prebuild` (the local config plugin `plugins/withJPush.js` writes the Android manifest placeholders). iOS needs the push capability and an APNs key uploaded to the JPush console. These steps follow the jpush-react-native documentation and have not been verified on a device yet.
+- The HTTP transport is injected (`src/http.ts`: `fetch` with a timeout), so `src/core/` is unit-tested without a network.
+
+<a id="1011-wechat-mini-program"></a>
+## 10.11 WeChat Mini Program (removed)
+
+Removed on 2026-12-08. A mini program in the background only reaches the member through one-time subscribe messages, one per dialog the member accepted, which cannot carry several tickets a day during the session; publishing it also needed an enterprise account with the securities advisory licence and an ICP-filed domain. The evaluation is in docs/delivery.md. The last version (WeChat login bound to a device, subscribe messages counted per device) stays in the quant repository under `app/wechat/` and `app/followapp/server/wechat.py`.
+
+<a id="1012-automation-from-strategy-code"></a>
+## 10.12 Automation from Strategy Code
+
+```python
+from followapp.admin.client import AdminClient
+
+client = AdminClient.from_env()
+client.publish_watch([{"code": "600519.XSHG"}], days=5, strategy="S3_sector")
+client.publish_signal("follow", "600519.XSHG", 20, strategy="S3_sector",
+                      client_id="s3-2026-11-04-600519-follow")      # live price
+client.publish_signal("clear", "600519.XSHG", 0, price_ref=1680.0,    # the strategy's fill price
+                      client_id="s3-2026-11-20-600519-clear")
+```
+
+Strategy code should pass its own fill price when it has one, so the published result matches the trade.
+
+`client_id` makes retries safe. The natural bridge is the existing JoinQuant → Redis signal queue (`docs/04_joinquant.md`): a consumer that turns strategy decisions into tickets (not implemented yet).
+
+<a id="1013-limitations-and-next-steps"></a>
+## 10.13 Limitations and Next Steps
+
+- Not run on a phone yet; JPush not tried end to end (docs/delivery.md); HarmonyOS has no closed-app notifications (Push Kit not integrated); the HarmonyOS HAP is unsigned until the AppGallery Connect certificate and profile are set (docs/ci.md).
+- Codes: email codes go through Tencent Cloud SES (set up and approved, docs/cloud.md). SMS codes go through Aliyun's 短信认证 (docs/hosting.md): implemented and signed correctly, waiting for the account to enable the service; until then members register and log in by code with their email (or by password with a phone number the admin entered).
+- Android without vendor channels: a swiped-away app gets no notification on Xiaomi, OPPO, vivo and Honor phones (docs/delivery.md); a foreground service during the session is not implemented yet.
+- One admin token, no per-operator accounts (the quant system and resellers use scoped API keys).
+- Payments are recorded by the admin; no online payment.
+- Market data comes from unofficial public endpoints (no licence, no SLA); a typed price is the fallback. A commercial feed would replace `market.py` behind the same interface.
+- Single server process with SQLite; enough for thousands of members, not for horizontal scaling.
+- Next: device test, JPush end-to-end test, Android foreground service, HarmonyOS Push Kit, strategy → ticket consumer, operator accounts.
