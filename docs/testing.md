@@ -1,0 +1,61 @@
+# Testing
+
+| Layer | What | Where | Runs |
+|---|---|---|---|
+| server | the API, accounts, picks, plans and seats, backups, the console's account, demo data | `tests/` (pytest, 157 tests) | `make test-server`, CI `server` |
+| app core | the app's data and rules without a phone: trades, picks, charts, swipes, months | `mobile/src/core/core.test.ts` (17 tests) | `make test-mobile`, CI `mobile` |
+| end to end | the admin console and the members' web app in a real browser against a real server | `e2e/` (Playwright, 12 tests) | `make e2e`, CI `e2e`; `make e2e-remote` against a test server |
+| network | a deployed server from the internet: TLS, registration, devices, live delivery, backups | `deploy/cloud/cloud_test.py` | `make cloud-test` (docs/cloud.md) |
+| phone | what only a phone shows: fingerprint, notifications with the app closed, HarmonyOS | test tasks on the owner's Honor PC (AGENTS.md) | by hand |
+
+## End-to-end tests (`e2e/`)
+
+Playwright drives Chromium. `make e2e` builds the web app (`make web`), starts a
+server of this checkout (`e2e/server.py`: the real app with fake market data for
+six real stocks at fixed prices, as a test deployment, with the web app at its
+own address the way Caddy serves it), fills it with demo data and runs:
+
+- console (`test_console.py`): sign-in, a wrong password, the language switch,
+  one session at a time (a second sign-in signs the first browser out), no API
+  keys and no strategy field in the console on the server; stock suggestions by
+  pinyin and code, clickable, "no match"; publishing a watch list and a follow /
+  clear ticket (one label per ticket); tier names in English and Chinese, the
+  expiry column wide enough; seats per plan and any picture (a 1200 px BMP) as
+  the payment QR code; the revenue report with the demo payments and its CSV in
+  Chinese.
+- web app (`test_webapp.py`, a phone-sized page with touch): login, swiping
+  between 监控池 / 跟仓 / 自选, a trade's tickets with the price before the
+  position, a pick asking for its position (empty: 30 %), at most four, changing
+  a position, 刷新会员状态 saying when, dragging the K-line to earlier days and
+  back with 最新, the plans with their seats.
+
+A failed test leaves a screenshot in `e2e/results/` (CI uploads it).
+
+**Against a test server** (from a network that reaches it; the company network
+does not, docs/cloud.md):
+
+```bash
+E2E_BASE_URL=https://app.dragon-quant0.site E2E_CONSOLE_PASSWORD=... make e2e-remote
+# also the tests that publish tickets and seed demo data (every member's phone gets them):
+E2E_BASE_URL=... E2E_CONSOLE_PASSWORD=... E2E_PUBLISH=1 make e2e-remote
+```
+
+It signs in to the console (signing out whoever is signed in there), makes
+members `demo-e2e-…@example.org` with random passwords, and at the end removes
+what it made (`{"what": "e2e"}`; other demo data stays). Neither the console's
+password nor the members' are printed in a failure. The first time, Playwright's browser may need the system's
+libraries: `uv run --group e2e playwright install --with-deps chromium` (asks for sudo).
+
+## Demo data
+
+`followapp-admin demo` (`followapp/admin/demo.py`) fills a test server: members
+of every tier who joined over the last six months, renewals, a partner, two
+pending orders, a watch list of six real stocks and follow / add / reduce / clear
+tickets at their live prices (stocks already held are left out). `--plans` also
+sets the demo plans' prices and seats; `--clear` removes every demo run. Members
+are `demo-<run>-<n>@example.org` (a reserved domain: no mail reaches it) with
+random passwords used once and kept nowhere; tickets carry a client_id `demo-…`.
+The tickets reach every member's phone like any other.
+
+The network test removes its own members, tickets and keys when it ends
+(`POST /admin/test/cleanup {"what": "network"}`, test servers only).
