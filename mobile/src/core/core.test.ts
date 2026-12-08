@@ -1,0 +1,322 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { ApiClient, ApiError, NetworkError, accountKind, errorCode, isDeviceLimit, isNotEntitled, type HttpRequest } from "./api";
+import { devicesText, hasPending, orderText, priceText, termText } from "./billing";
+import { ServerPool } from "./failover";
+import {
+  accessText, changeSince, describeSignal, displayCode, formatChange, formatTime, quotePageUrl, quotePollInterval,
+  remainingText,
+} from "./format";
+import { LiveClient, reconnectDelay, type SocketLike, type Timers } from "./liveClient";
+import { applyLiveMessage, byCategory, categoryOf, latestId, mergeSignals, unreadCount } from "./signals";
+import { pickRows, summarize } from "./picks";
+import { buildTrades, hasUnread, tradeChange } from "./trades";
+import type { LiveMessage, Order, Signal, User } from "./types";
+
+function signal(id: number, extra: Partial<Signal> = {}): Signal {
+  return {
+    id, created_at: "2026-11-04T06:35:00+00:00", action: "follow", code: "600519.XSHG",
+    name: "贵州茅台", position_pct: 20, price_ref: 1500, note: "", strategy: "", retracted: false,
+    retract_reason: "", expires_at: null, batch_id: null, converted_signal_id: null, entry_price: null,
+    change_pct: null, held_days: null, entry_signal_id: null, ...extra,
+  };
+}
+
+test("signals merge newest first and replace retracted copies", () => {
+  const merged = mergeSignals([signal(1), signal(2)], [signal(3), signal(1, { retracted: true })]);
+  assert.deepEqual(merged.map((s) => s.id), [3, 2, 1]);
+  assert.equal(merged[2].retracted, true);
+  assert.equal(latestId(merged), 3);
+  assert.equal(unreadCount(merged, 1), 2);
+  const live = applyLiveMessage(merged, { type: "signal", signal: signal(4) });
+  assert.equal(live[0].id, 4);
+  assert.equal(applyLiveMessage(merged, { type: "pong" }), merged);
+  const batch = applyLiveMessage([], { type: "signals", signals: [signal(8, { action: "watch" }), signal(9, { action: "watch" })] });
+  assert.deepEqual(batch.map((s) => s.id), [9, 8]);
+});
+
+test("live change and quote polling follow the trading session", () => {
+  assert.equal(changeSince(110, 100)?.toFixed(2), "10.00");
+  assert.equal(changeSince(110, null), null);
+  assert.equal(changeSince(undefined, 100), null);
+  // Thursday 2026-11-05 10:00 and 20:00 China time, Saturday 10:00
+  assert.equal(quotePollInterval(Date.parse("2026-11-05T02:00:00Z")), 15_000);
+  assert.equal(quotePollInterval(Date.parse("2026-11-05T12:00:00Z")), 300_000);
+  assert.equal(quotePollInterval(Date.parse("2026-11-07T02:00:00Z")), 300_000);
+});
+
+test("categories and the watch pool expire with time", () => {
+  const now = Date.parse("2026-11-04T06:00:00Z");
+  const list = [
+    signal(1),
+    signal(2, { action: "clear", position_pct: 0, change_pct: 10, entry_price: 1400, held_days: 5 }),
+    signal(3, { action: "watch", expires_at: "2026-11-06T07:00:00+00:00" }),
+    signal(4, { action: "watch", expires_at: "2026-11-03T07:00:00+00:00" }),
+    signal(5, { action: "watch", expires_at: "2026-11-06T07:00:00+00:00", retracted: true }),
+  ];
+  assert.deepEqual(list.map(categoryOf), ["follow", "exit", "watch", "watch", "watch"]);
+  assert.deepEqual(byCategory(list, "watch", now).map((s) => s.id), [3]);
+  assert.deepEqual(byCategory(list, "exit", now).map((s) => s.id), [2]);
+  assert.equal(remainingText("2026-11-06T07:00:00+00:00", now), "剩余 2 天");
+  assert.equal(remainingText("2026-11-04T09:30:00+00:00", now), "剩余 4 小时");
+  assert.equal(remainingText("2026-11-03T07:00:00+00:00", now), "已到期");
+  assert.equal(formatChange(10), "+10.00%");
+  assert.equal(formatChange(-3.456), "-3.46%");
+  assert.equal(describeSignal(list[1]), "清仓 贵州茅台 600519 涨跌幅 +10.00%");
+  assert.equal(describeSignal(list[2]), "监控 贵州茅台 600519");
+});
+
+test("formatting uses China time and strips exchange suffixes", () => {
+  assert.equal(formatTime("2026-11-04T06:35:00+00:00"), "11-04 14:35");
+  assert.equal(displayCode("600519.XSHG"), "600519");
+  assert.equal(describeSignal(signal(1)), "跟仓 贵州茅台 600519 目标仓位 20%");
+  assert.equal(describeSignal(signal(1, { action: "clear", position_pct: 0 })), "清仓 贵州茅台 600519");
+  const user: User = {
+    id: 1, phone: "1", email: null, name: "", tier: "high", tier_label: "高端用户", status: "active",
+    paid_until: "2026-12-31", lifetime: false, entitled: true, device_limit: 1, created_at: "", updated_at: "",
+  };
+  assert.equal(accessText(user), "订阅有效期至 2026-12-31");
+  assert.equal(accessText({ ...user, entitled: false }), "订阅已到期（2026-12-31）");
+  assert.equal(accessText({ ...user, status: "paused" }), "账户已暂停");
+  assert.equal(accessText({ ...user, tier: "vvip", paid_until: null, lifetime: true }), "永久有效");
+});
+
+test("server pool prefers the last good server and skips failed ones", () => {
+  let now = 0;
+  const pool = new ServerPool(["https://a", "https://b"], 1000, () => now);
+  assert.deepEqual(pool.ordered(), ["https://a", "https://b"]);
+  pool.markBad("https://a");
+  assert.deepEqual(pool.ordered(), ["https://b", "https://a"]);
+  pool.markGood("https://b");
+  now = 5000;
+  assert.deepEqual(pool.ordered(), ["https://b", "https://a"]);
+});
+
+function response(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+}
+
+test("api client fails over on network errors and 5xx, not on 4xx", async () => {
+  const calls: string[] = [];
+  const fetchImpl = async (url: string) => {
+    calls.push(url);
+    if (url.startsWith("https://a")) {
+      throw new TypeError("network down");
+    }
+    if (url.includes("/api/me")) {
+      return response(401, { detail: "invalid or expired token" });
+    }
+    if (url.includes("/api/watch")) {
+      return response(409, { detail: { code: "device_limit", message: "bound" } });
+    }
+    if (url.includes("/api/signals")) {
+      return response(403, { detail: { code: "not_entitled", status: "active", paid_until: "2026-01-01" } });
+    }
+    return response(200, { token: "t", user: { id: 1 } });
+  };
+  const api = new ApiClient(new ServerPool(["https://a", "https://b"]), fetchImpl);
+  const login = await api.login("13800000001", "secret123", { id: "device-0001", name: "test", platform: "android" });
+  assert.equal(login.token, "t");
+  assert.deepEqual(calls, ["https://a/api/login", "https://b/api/login"]);
+  api.token = "t";
+  await assert.rejects(api.me(), (error: unknown) => error instanceof ApiError && error.status === 401);
+  await assert.rejects(api.signals(), (error: unknown) => isNotEntitled(error));
+  await assert.rejects(api.watch(), (error: unknown) => isDeviceLimit(error));
+  assert.equal(api.liveUrl(), "wss://b/ws?token=t");
+
+  const down = new ApiClient(new ServerPool(["https://a"]), async () => response(503, {}));
+  await assert.rejects(down.me(), (error: unknown) => error instanceof NetworkError);
+});
+
+test("registration sends the account, the code and this device", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  const api = new ApiClient(new ServerPool(["https://a"]), async (url, init) => {
+    bodies.push({ url, ...JSON.parse(init.body ?? "{}") });
+    if (url.endsWith("/api/codes")) {
+      return { status: 202, ok: true, json: async () => ({ channel: "email", expires_in: 600, resend_after: 60 }) };
+    }
+    if (url.endsWith("/api/register") && JSON.parse(init.body ?? "{}").code !== "123456") {
+      return { status: 400, ok: false, json: async () => ({ detail: { code: "code_invalid" } }) };
+    }
+    return { status: 200, ok: true, json: async () => ({ token: "t", user: { id: 2, tier: "trial" } }) };
+  });
+  const device = { id: "device-0001", name: "Mate 70", platform: "harmony" as const };
+  assert.equal((await api.sendCode("a@example.com", "register")).resend_after, 60);
+  await assert.rejects(api.register("a@example.com", "000000", "secret123", device),
+    (error: unknown) => errorCode(error) === "code_invalid");
+  assert.equal((await api.register("a@example.com", "123456", "secret123", device)).user.tier, "trial");
+  assert.deepEqual(bodies[2], {
+    url: "https://a/api/register", account: "a@example.com", code: "123456", password: "secret123",
+    device_id: "device-0001", device_name: "Mate 70", platform: "harmony",
+  });
+  await api.resetPassword("13800000001", "654321", "brand-new-1");
+  assert.deepEqual(bodies[3], { url: "https://a/api/password/reset", account: "13800000001", code: "654321",
+    password: "brand-new-1" });
+  await api.loginWithCode("13800000001", "112233", device);
+  assert.deepEqual(bodies[4], { url: "https://a/api/login/code", account: "13800000001", code: "112233",
+    device_id: "device-0001", device_name: "Mate 70", platform: "harmony" });
+  assert.equal(accountKind("a@example.com"), "email");
+  assert.equal(accountKind("+86 138 0000 0001"), "phone");
+});
+
+test("api client hands headers, body and timeout to the injected transport", async () => {
+  const seen: HttpRequest[] = [];
+  const api = new ApiClient(new ServerPool(["https://a"]), async (_url, init) => {
+    seen.push(init);
+    return { status: 409, ok: false, json: async () => ({ detail: { code: "code_invalid" } }) };
+  }, 2500);
+  api.token = "t";
+  await assert.rejects(api.request("POST", "/api/register", { account: "x" }),
+    (error: unknown) => errorCode(error) === "code_invalid");
+  assert.deepEqual(seen, [{
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer t" },
+    body: JSON.stringify({ account: "x" }),
+    timeoutMs: 2500,
+  }]);
+});
+
+class FakeSocket implements SocketLike {
+  onopen: (() => void) | null = null;
+  onmessage: ((event: { data: unknown }) => void) | null = null;
+  onclose: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  sent: string[] = [];
+  closed = false;
+  constructor(readonly url: string) {}
+  send(data: string) { this.sent.push(data); }
+  close() { this.closed = true; }
+}
+
+function manualTimers() {
+  const pending: { callback: () => void; ms: number; interval: boolean }[] = [];
+  const timers: Timers = {
+    setTimeout: (callback, ms) => { const t = { callback, ms, interval: false }; pending.push(t); return t; },
+    clearTimeout: (handle) => { pending.splice(pending.indexOf(handle as never), 1); },
+    setInterval: (callback, ms) => { const t = { callback, ms, interval: true }; pending.push(t); return t; },
+    clearInterval: (handle) => { pending.splice(pending.indexOf(handle as never), 1); },
+  };
+  return { timers, pending };
+}
+
+test("live client reconnects with backoff, pings, and stops when denied", () => {
+  assert.deepEqual([0, 1, 2, 10].map(reconnectDelay), [1000, 2000, 4000, 30000]);
+  const sockets: FakeSocket[] = [];
+  const messages: LiveMessage[] = [];
+  const failed: string[] = [];
+  const { timers, pending } = manualTimers();
+  const client = new LiveClient(() => "wss://b/ws?token=t", (url) => {
+    const socket = new FakeSocket(url);
+    sockets.push(socket);
+    return socket;
+  }, { onMessage: (m) => messages.push(m), onConnectFailed: (url) => failed.push(url) }, timers, 25_000);
+
+  client.start();
+  sockets[0].onclose?.();
+  assert.deepEqual(failed, ["wss://b/ws?token=t"]);
+  assert.equal(pending[0].ms, 1000);
+  pending[0].callback();
+  pending.splice(0, 1);
+  const socket = sockets[1];
+  socket.onopen?.();
+  assert.equal(pending.find((t) => t.interval)?.ms, 25_000);
+  pending.find((t) => t.interval)?.callback();
+  assert.deepEqual(socket.sent, ["ping"]);
+  socket.onmessage?.({ data: JSON.stringify({ type: "signal", signal: signal(7) }) });
+  socket.onmessage?.({ data: "not json" });
+  socket.onmessage?.({ data: JSON.stringify({ type: "denied", status: "active", paid_until: "2026-01-01" }) });
+  assert.deepEqual(messages.map((m) => m.type), ["signal", "denied"]);
+  assert.equal(socket.closed, true);
+  assert.equal(pending.length, 0);
+});
+
+test("follow, add, reduce and clear of one stock become one trade", () => {
+  const trades = buildTrades([
+    signal(1, { action: "follow", position_pct: 20, price_ref: 1500, created_at: "2026-11-04T02:00:00Z" }),
+    signal(2, { action: "watch", code: "300750.XSHE" }),
+    signal(3, { action: "follow", code: "300750.XSHE", name: "宁德时代", price_ref: 200 }),
+    signal(4, { action: "add", position_pct: 30, price_ref: 1530 }),
+    signal(5, { action: "reduce", position_pct: 10, price_ref: 1600, entry_price: 1510 }),
+    signal(6, { action: "follow", code: "000001.XSHE", name: "平安银行", price_ref: 11 }),
+    signal(7, { action: "retract" as Signal["action"], retracted: true }),
+    signal(8, { action: "clear", position_pct: 0, price_ref: 1680, entry_price: 1510, change_pct: 11.26,
+      held_days: 6, created_at: "2026-11-10T02:00:00Z" }),
+    signal(9, { action: "follow", price_ref: 1650 }),
+    signal(10, { action: "add", code: "000001.XSHE", position_pct: 20, retracted: true }),
+  ]);
+  assert.deepEqual(trades.map((t) => [t.code, t.tickets.map((x) => x.id)]), [
+    ["600519.XSHG", [9]], ["000001.XSHE", [6]], ["300750.XSHE", [3]], ["600519.XSHG", [1, 4, 5, 8]],
+  ]);
+  const closed = trades[3];
+  assert.equal(closed.closedAt, "2026-11-10T02:00:00Z");
+  assert.equal(closed.openedAt, "2026-11-04T02:00:00Z");
+  assert.deepEqual([closed.followPrice, closed.entryPrice, closed.exitPrice], [1500, 1510, 1680]);
+  assert.deepEqual([closed.changePct, closed.heldDays, closed.positionPct, closed.latestId], [11.26, 6, 0, 8]);
+  assert.deepEqual([trades[1].closedAt, trades[1].positionPct, trades[1].entryPrice], [null, 20, 11]);
+  assert.equal(hasUnread(closed, 7), true);
+  assert.equal(hasUnread(trades[2], 7), false);
+});
+
+test("the quote page of a stock on each exchange", () => {
+  assert.equal(quotePageUrl("600519.XSHG"), "https://wap.eastmoney.com/quote/stock/1.600519.html");
+  assert.equal(quotePageUrl("300750.XSHE"), "https://wap.eastmoney.com/quote/stock/0.300750.html");
+  assert.equal(quotePageUrl("920019.BJ"), "https://wap.eastmoney.com/quote/stock/0.920019.html");
+  assert.equal(quotePageUrl("688981"), "https://wap.eastmoney.com/quote/stock/1.688981.html");
+});
+
+test("picks: a trade floats against the average entry, a watch item against its pool price", () => {
+  const now = Date.parse("2026-11-05T02:00:00Z");
+  const signals = [
+    signal(1, { action: "follow", position_pct: 20, price_ref: 100 }),
+    signal(2, { action: "watch", code: "300750.XSHE", name: "宁德时代", price_ref: 200,
+      expires_at: "2026-11-06T07:00:00+00:00" }),
+    signal(3, { action: "watch", code: "000001.XSHE", name: "平安银行", price_ref: 10,
+      expires_at: "2026-11-04T07:00:00+00:00" }),
+    signal(4, { action: "follow", code: "688981.XSHG", name: "中芯国际", price_ref: 50 }),
+    signal(5, { action: "clear", code: "688981.XSHG", position_pct: 0, price_ref: 60, change_pct: 20 }),
+  ];
+  const trades = buildTrades(signals);
+  const quote = (code: string, price: number) => ({ code, name: "", price, prev_close: price, change_pct: 0, time: "" });
+  const quotes = { "600519.XSHG": quote("600519.XSHG", 110), "300750.XSHE": quote("300750.XSHE", 190) };
+  const positions = [{ code: "600519.XSHG", name: "", position_pct: 20, entry_price: 104, opened_at: "", signal_ids: [1] }];
+  const picks = [1, 2, 3, 4, 99].map((id) => ({ signal_id: id, created_at: "2026-11-04T03:00:00Z" }));
+  const rows = pickRows(picks, signals, trades, quotes, positions, now);
+  assert.deepEqual(rows.map((row) => [row.signalId, row.kind, row.state, row.changePct?.toFixed(2) ?? null]), [
+    [1, "trade", "following", "5.77"],
+    [2, "watch", "watching", "-5.00"],
+    [3, "watch", "expired", null],
+    [4, "trade", "closed", "20.00"],
+  ]);
+  assert.equal(tradeChange(trades.find((t) => t.code === "600519.XSHG")!, quotes["600519.XSHG"])?.toFixed(2), "10.00");
+  const summary = summarize(rows.map((row) => row.changePct));
+  assert.deepEqual([summary.count, summary.measured, summary.up, summary.down], [4, 3, 2, 1]);
+  assert.equal(summary.averagePct?.toFixed(2), "6.92");
+  assert.equal(summarize([]).averagePct, null);
+});
+
+test("plans and orders read as the member sees them", async () => {
+  assert.equal(priceText(399), "¥399");
+  assert.equal(priceText(99.5), "¥99.50");
+  assert.equal(termText({ months: 3 }), "3 个月");
+  assert.equal(termText({ months: 24 }), "2 年");
+  assert.equal(termText({ months: null }), "永久");
+  assert.equal(devicesText({ device_limit: 0 }), "设备数不限");
+  const order: Order = { id: 1, tier: "high", label: "高端用户", months: 3, price: 399, status: "rejected",
+    member_note: "", admin_note: "未收到款", created_at: "2026-12-09T08:00:00+00:00", decided_at: null };
+  assert.equal(orderText(order), "未通过：未收到款");
+  assert.equal(hasPending([order, { ...order, status: "pending" }]), true);
+  assert.equal(hasPending([order]), false);
+
+  const calls: { method: string; url: string; body: unknown }[] = [];
+  const api = new ApiClient(new ServerPool(["https://a"]), async (url, init) => {
+    calls.push({ method: init.method, url, body: init.body ? JSON.parse(init.body) : null });
+    return { status: 200, ok: true, json: async () => ({}) };
+  });
+  await api.createOrder("high", "张三 1234");
+  await api.cancelOrder(7);
+  assert.deepEqual(calls, [
+    { method: "POST", url: "https://a/api/orders", body: { tier: "high", note: "张三 1234" } },
+    { method: "DELETE", url: "https://a/api/orders/7", body: null },
+  ]);
+});
