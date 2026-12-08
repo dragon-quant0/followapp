@@ -1,0 +1,77 @@
+# The cloud VM and the backup storage deploy/cloud/infra.py makes
+# (docs/cloud.md). deploy/cloud/local/infra.toml (not in git) overrides any
+# value, table by table: there go the build machine's SSH proxy and the
+# ACME email.
+
+[vm]
+name = "followapp-{env}"       # the VM's name and the ssh config's Host
+user = "ubuntu"                # the image's default user, with sudo without a password
+firewall = "followapp-cloud"   # the security group, made with these ports open if missing
+tcp = [80, 443]                # HTTP-01 and the redirect, HTTPS (8800 stays closed); 22 only for access = "ssh"
+access = "tat"                 # how cloud.sh reaches the VM: tat (its agent, through the API) or ssh
+
+[dns]
+domain = "dragon-quant0.site"  # a DNSPod zone of the same account
+# A records pointed at the VM: app.dragon-quant0.site, the address of the web app and
+# of the apps (it goes to the production environment once there is one);
+# test-api.dragon-quant0.site, which the APKs up to v0.3.0-test.5 use; and
+# test-<instance id>, the VM's own
+# name: no resolver has cached it, so the network test right after up never reaches
+# a VM an earlier cycle destroyed
+names = ["{env}-api", "app", "{env}-{vm}"]
+ttl = 600                      # DNSPod's free plan allows no less
+
+[ssh]
+key = "~/.ssh/followapp-cloud" # its .pub goes into the VM through cloud-init
+proxy = ""                     # a ProxyCommand, when the build machine reaches out only through a proxy
+
+[acme]
+email = ""                     # Let's Encrypt's contact; empty: none
+
+# Hong Kong: a website on a domain needs no ICP filing there, and the
+# mainland reaches it well. 2026-12-08 (DescribeZoneInstanceConfigInfos):
+# SA2.MEDIUM2, 2 cores, 2 GB, 0.09 CNY an hour; traffic billed per GB.
+[tencent]
+region = "ap-hongkong"
+zone = "ap-hongkong-2"
+instance_type = "SA2.MEDIUM2"
+image = "img-oqygozm7"         # Ubuntu Server 24.04 LTS 64-bit, UEFI (public image)
+disk_type = "CLOUD_BSSD"
+disk_gb = 20
+bandwidth_mbps = 10
+login_key = ""                 # a key pair id (skey-...) to log in with as well; empty: a random password
+
+# Backups in another region than the server, so one region's failure does
+# not take both. COS standard storage, 2026-12: about 0.12 CNY per GB a
+# month; the encrypted snapshots are kilobytes.
+[storage]
+region = "ap-guangzhou"
+bucket = "followapp-backup"    # followapp-backup-<APPID>
+noncurrent_days = 30           # a replaced version of the backup is kept 30 days
+server_user = "followapp-server"
+ops_user = "followapp-ops"
+
+# Verification mails through Tencent Cloud SES's API (infra.py mail): the
+# domain above as the sending identity. 2026-11-26 (kario-internal): 0.0019
+# CNY a mail after the account's first 1000, nothing a month.
+[mail]
+region = "ap-hongkong"
+sender = "noreply@{domain}"
+name = "跟仓助手"               # the sender's name the members see (Chinese on purpose)
+template_prefix = "followapp"   # followapp-register, followapp-reset, followapp-login
+dmarc = "none"                  # DMARC policy: none only watches
+dkim_bits = 2048
+
+# SMS codes through Aliyun 号码认证服务 › 短信认证 (infra.py sms, docs/hosting.md):
+# open to an individual account, with Aliyun's own signatures and templates only.
+[sms]
+user = "followapp-sms"         # the RAM user the server sends with
+sign = "速通互联验证码"          # one of the console's 赠送签名 (Aliyun's), exactly as shown there
+template_register = "100001"   # Aliyun's 登录/注册 template: ${code}, ${min}
+template_reset = "100003"      # 重置密码
+template_login = "100001"
+
+# Huawei's Command Line Tools for CI's HarmonyOS build (infra.py harmony-tools,
+# docs/ci.md): a release of this private repository of the owner's; free.
+[harmony]
+tools_repo = "dragon-quant0/harmony-tools"
