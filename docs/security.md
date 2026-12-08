@@ -1,0 +1,232 @@
+# Security: transport, accounts, keys, storage
+
+What is implemented and checked (tests, and the network test of
+docs/cloud.md), and what is not.
+
+## Transport between the phones and the server
+
+- **TLS only.** Caddy terminates HTTPS with a Let's Encrypt certificate
+  (TLS 1.2 and 1.3; the network test saw TLS 1.3), redirects HTTP to HTTPS
+  (308) and sends HSTS (`max-age=31536000`), `X-Content-Type-Options:
+  nosniff`, `Referrer-Policy: no-referrer`, no `Server` header, and refuses
+  request bodies over 10 MB before they reach the server. The app
+  server listens on 127.0.0.1:8800 only; the security group opens 80 and
+  443 (and 22 only for `vm.access = "ssh"`).
+- **The app trusts only the expected CAs** (`mobile/plugins/withNetworkSecurity.js`):
+
+  | Platform | What the app enforces |
+  |---|---|
+  | Android | `network_security_config.xml`: the server names in `FOLLOW_SERVERS` must chain to one of the pinned CA keys until `FOLLOW_PIN_EXPIRATION` (default 2028-12-31, after which Android stops enforcing them so a never-updated app keeps working); user-installed CAs are not trusted; plain HTTP is refused except to `http://` servers in the list (development) |
+  | iOS 14+ | `NSPinnedDomains` with the same CA keys (`NSPinnedCAIdentities`); `NSAllowsArbitraryLoads` off; exceptions only for `http://` servers in the list |
+  | HarmonyOS | `network_config.json`: no user-installed CA is trusted (`trust-global-user-ca`, `trust-current-user-ca` false); plain HTTP refused except to `http://` servers in the list. No pin-set: HarmonyOS matches pins against the server's own key, and Caddy makes a new key at every renewal (about every 60 days), so a pinned app would stop working |
+
+  The pins are the SPKI SHA-256 of Let's Encrypt's roots, read from
+  letsencrypt.org on 2026-12-08; the test server's chain (leaf ← YE2 ← Root
+  YE ← ISRG Root X2 ← ISRG Root X1) contains them:
+
+  | CA | SPKI SHA-256 (base64) |
+  |---|---|
+  | ISRG Root X1 | `C5+lpZ7tcVwmwQIMcRtPbsQtWLABXhQzejna0wHFr8M=` |
+  | ISRG Root X2 | `diGVwiVYbubAI3RW4hB9xU8e/CH2GnkuvVFZE8zmgzI=` |
+  | ISRG Root YE | `sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=` |
+  | ISRG Root YR | `fk6IOKit1ild5647BH06ujSIq5XbCgqlbYl6ANhhi88=` |
+
+  Pinning CAs rather than the server's key survives renewals; it fails only
+  if the server moves to another CA, which then needs an app release with
+  new `FOLLOW_PINS` first. `cloud_test.py` prints the server's leaf pin and
+  `openssl s_client -showcerts` shows the chain.
+
+  What this stops: reading or changing the traffic with a proxy and a
+  user-installed CA (Charles, mitmproxy), and a certificate from a CA that
+  is not Let's Encrypt. What it does not stop: a rooted or jailbroken phone
+  whose app is hooked, or a copied token used from another place until it
+  is revoked (below). Sensitive data is not encrypted a second time in the
+  app layer; the signals reach every paying member anyway.
+- **The WebSocket** is `wss://` on the same origin and certificate.
+- **The web app** (iPhone home screen, browsers) is served by Caddy from
+  the same origin as the API, with a Content-Security-Policy that allows
+  only its own scripts, workers and connections (no third-party script, no
+  framing). There is no pinning in a browser; it trusts the system's CAs.
+  Its token lives in the browser's localStorage for the origin (a page has
+  no keystore), the device id is per browser and binds like a phone, and it
+  has no fingerprint login.
+- **Web Push** (`followapp/server/webpush.py`): the server signs with its
+  VAPID key (`FOLLOWAPP_VAPID_KEY`, never changed once browsers subscribed)
+  and encrypts every message for the subscribing browser (RFC 8291), so
+  Apple's or another push service carries it unread. A subscription is
+  accepted only for the push services' own HTTPS hosts (Apple, Google,
+  Mozilla, Microsoft): a member cannot make the server send requests to
+  another address.
+
+## Accounts and sessions
+
+- Passwords: scrypt (N=2^14, r=8, p=1, 16-byte salt). A changed or reset
+  password logs the account out everywhere (`token_version`).
+- Tokens: HMAC-SHA256 over the user id, the token version, the device id and
+  the issue time, valid `FOLLOWAPP_TOKEN_TTL_DAYS` (30). A token works only
+  while its device is bound to the account: unbinding a device in the admin
+  console (or lowering the device limit, which keeps the most recently used
+  devices) logs that device out on its next request.
+- Login keys (fingerprint login): 32 random bytes per device, stored on the
+  server as HMAC-SHA256 under `FOLLOWAPP_SECRET` over the user, the device,
+  the token version and the key. The app keeps the key in the secure store
+  and uses it only after the phone's fingerprint or face check. It works
+  only on its device while that device is bound; a password reset (new
+  token version), unbinding the device, a new key or `DELETE
+  /api/login-key` ends it, and failed tries count towards the lockout.
+- One phone per member: every tier but `reseller` binds one device. A login
+  on a new device takes the place of the least recently used one, at most
+  the console's "phone changes / 30 days" times (default 3), counted from
+  the audit trail's `device_replaced` entries; after that it is refused (409
+  `device_limit`) until the trader unbinds. The replaced device's token, push
+  registration, Web Push subscription and login key go with its binding, and
+  its live connection ends at its next ping (the server checks the token,
+  the binding and the entitlement again every 25 s).
+- Login: five wrong passwords lock the account for 15 minutes.
+- Verification codes (registration, login without the password, password reset): six digits from
+  `secrets.randbelow`, stored as HMAC-SHA256 under `FOLLOWAPP_SECRET`,
+  valid 10 minutes, burnt after five wrong tries, one per minute and ten a
+  day per account, 30 an hour per IP; 20 registrations a day per IP; one
+  trial per device id. A reset for an unknown account answers like a known
+  one and sends nothing.
+- `/api/me` returns only what a member may see; the admin's notes, the
+  address and the referral stay in `/admin/users`.
+- All admin writes, logins, failed logins, bindings, replaced and refused
+  devices, code sends, orders, settings and key changes go to the audit trail
+  with time and IP (the payment QR code as `<image>`, contact details masked).
+- `/admin/test/code` (the last verification code sent, for the network test)
+  exists only on a server whose codes go to the log (`FOLLOWAPP_LOG_CODES=1`,
+  test deployments) and needs the admin token.
+
+## The admin console on the server
+
+For an admin without a terminal the server serves the console itself at
+`/console/` (`followapp/server/routes/console.py`, `console.py`), with one
+built-in account: `FOLLOWAPP_CONSOLE_USER` (`admin`) and
+`FOLLOWAPP_CONSOLE_PASSWORD` (at least 12 characters; `cloud.sh deploy`
+makes 16 random ones once, in `server-<env>.env`). Without the password there
+is no console (404).
+
+- **One session at a time**: a sign-in replaces the session before it, whose
+  browser gets 401 `console_replaced` on its next request and shows "signed in
+  somewhere else at …"; the new sign-in is told where the ended one came from.
+  The session ends after `FOLLOWAPP_CONSOLE_IDLE_HOURS` (12) without a request
+  and on sign-out. It is kept as the SHA-256 of a random 32-byte token in the
+  database's `meta` table: not in snapshots or backups, kept across restarts.
+- **The cookie**: `followapp_console`, `HttpOnly`, `Secure`, `SameSite=Strict`,
+  `Path=/admin`. It only counts on a request that also carries the header
+  `X-Followapp-Console`, which another site's page can neither add (the server
+  answers no CORS) nor make the browser send with the cookie (SameSite).
+- **Wrong passwords**: five from one IP in 15 minutes lock that IP for 15
+  minutes (429 `console_locked`); every sign-in, failure and sign-out is in the
+  audit trail with the IP (actor `console`).
+- **What it may**: everything the admin token may through `/admin/*` except
+  snapshot, restore and the network test's codes (`auth.root`: the admin token
+  or an admin key only). The page's Content-Security-Policy allows only the
+  server's own scripts and no framing.
+- It shares its origin with the web app (`app.dragon-quant0.site`): a script
+  injected into the web app could act with the console's cookie while the
+  admin is signed in on that browser. The web app runs no third-party code and
+  its own CSP allows only its own scripts; a production server can give the
+  console its own name.
+
+## API keys
+
+`/admin/keys` makes keys of three scopes; the key is shown once, the server
+keeps its SHA-256 (in snapshots too) and when it was last used:
+
+| Scope | For | May |
+|---|---|---|
+| `publish` | the quant system | publish and retract tickets, read tickets, positions, acks, stock search and quotes; nothing about members |
+| `member` | a reseller's own systems (the user must be a `reseller`) | the member API (`/api/signals`, `/api/watch`, `/api/positions`, `/api/quotes`, `/ws`) without a device; stops working when the user is no longer a reseller or is disabled |
+| `admin` | automation that needs everything | what the admin token may |
+
+Revoking a key (`followapp-admin keys revoke ID`, the web console) takes
+effect on the next request. The audit trail names the key that published a
+ticket (`key:1 quant`).
+
+## Storage
+
+- **The database** is SQLite (WAL) at `/var/lib/followapp/followapp.db` on
+  the VM's cloud disk, in a directory only the `followapp` service user can
+  read (0700; `UMask=0077`; the systemd unit has `ProtectSystem=strict`,
+  `ProtectHome`, `PrivateTmp`, `NoNewPrivileges`). Enough for thousands of
+  members; TencentDB would cost from about 100 CNY a month and add little at
+  this size. What it holds: members (phone or email, name, tier, expiry,
+  device limit, address, notes), their bound devices, payments, partners,
+  tickets and receipts, the members' picks, the last 12 monthly statements,
+  API keys and the audit trail. Secrets only as hashes: passwords (scrypt),
+  verification codes and login keys (HMAC-SHA256 under `FOLLOWAPP_SECRET`),
+  API keys (SHA-256); tokens are not stored at all.
+- **Contact details encrypted** (`followapp/server/fields.py`): members'
+  phone numbers, emails and addresses and the partners' contacts are
+  AES-256-GCM ciphertext under `FOLLOWAPP_DATA_KEY` (its own random 32
+  bytes, not the token secret), a random nonce per value and the column as
+  associated data. Login and uniqueness use an HMAC-SHA256 index of the
+  normalized phone or email; verification codes are kept by an index of the
+  account. The audit trail masks them (`138****0001`, `w***@example.com`),
+  and so do the server's logs. The admin console and the members' own
+  `/api/me` get them decrypted through the API. SQLite runs with
+  `secure_delete`; the migration that encrypted the older rows (schema 7)
+  vacuumed the file and truncated the write-ahead log, so a copy of the
+  database file, of its snapshot on disk or of a decrypted backup shows no
+  contact detail. A restore needs the same `FOLLOWAPP_DATA_KEY` (refused
+  otherwise). Backups made before 2026-12-09 still hold them in plain text
+  inside the backup encryption; they expire after 365 days.
+- **Off-server backups**: the server encrypts every snapshot itself
+  (AES-256-GCM over gzip, `FOLLOWAPP_BACKUP_KEY`, a random 32-byte key) and
+  puts it in the private COS bucket `followapp-backup-<APPID>` in
+  ap-guangzhou, another region than the server, after a change (at most
+  once per `FOLLOWAPP_BACKUP_INTERVAL_SECONDS`) and hourly, as one object,
+  `backups/latest.json.gz.enc`. The bucket only holds ciphertext; it is
+  versioned, and each upload's replaced version is kept 30 days (the
+  current one never expires: it is the only copy). The server's CAM user
+  may only add objects under `backups/`: a stolen server can neither read
+  nor delete a version, and what it writes over the backup leaves the
+  versions before it for 30 days. The dated objects of before 2026-12-10
+  (`backups/<date>/...`) expire by a lifecycle rule.
+- **Restore**: download the backup, or an earlier version of it (the COS
+  console's version list, `tccli cos`, or the `followapp-ops` key),
+  `followapp-admin backup-decrypt FILE >
+  snapshot.json`, then `followapp-admin restore --snapshot snapshot.json`
+  on a new server started with the same `FOLLOWAPP_SECRET`.
+- **Keys to keep offline**: `deploy/cloud/local/backup.key` (without it no
+  backup can be read), `server-<env>.env` (`FOLLOWAPP_SECRET`, the admin
+  token, `FOLLOWAPP_DATA_KEY` without which no contact detail can be read,
+  `FOLLOWAPP_VAPID_KEY`), `android-release.jks` with `android-release.env` (without them no
+  APK updates an installed one), `harmony-release.p12` with `.env`, `.cer`
+  and `.p7b`. They are in the git-ignored `deploy/cloud/local/` (mode 600) on
+  the build machine only; `make local-backup` puts the whole folder into a
+  password-protected 7z for a USB drive or a second disk. The CAM / RAM keys
+  and the VM state in it can be made again.
+- **The admin console's mirror** (`~/.followapp/backup/` on the trader's PC)
+  holds unencrypted snapshots: password hashes, devices, payments, orders and
+  tickets in the clear, contact details sealed under `FOLLOWAPP_DATA_KEY`.
+  Keep that PC and its disk encrypted.
+
+## Cloud credentials
+
+The build machine's tccli runs with the account's own key; nothing in this
+repository reads it, and no server gets it. The server gets the key of the
+CAM user `followapp-server` (no console login): `cos:PutObject` on
+`backups/*`, `ses:SendEmail`, `sms:SendSms`. The owner's tools use
+`followapp-ops`: the bucket's versioning and lifecycle, listing and reading
+backups, no delete. `deploy/cloud/infra.py storage up` makes both (docs/cloud.md).
+SMS codes go through Aliyun with the key of the RAM user `followapp-sms`
+(no console login), whose only permission is `dypns:SendSmsVerifyCode`;
+the build machine's aliyun CLI is logged in as the owner, `infra.py sms up`
+makes the user.
+
+## Not done yet
+
+- Operator accounts: the local web console uses the one admin token (on the
+  trader's PC, never in a browser), the console on the server one built-in
+  account; no accounts per person, no second factor, no password change in
+  the console (the owner changes `FOLLOWAPP_CONSOLE_PASSWORD` and deploys).
+- Device attestation (Play Integrity, App Attest, HarmonyOS Device
+  Certification) and request signing with a key in the phone's keystore.
+- SMS codes (registration and login by phone) through Aliyun: the sender
+  and the RAM user are done and Aliyun accepts the signed request, but the
+  account has not enabled 号码认证服务 yet (`isv.PRODUCT_UN_SUBSCRIPT`,
+  2026-12-09). Email codes work: SES identity, sender and templates
+  approved on 2026-12-08 (docs/cloud.md).
