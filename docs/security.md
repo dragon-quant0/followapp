@@ -1,0 +1,157 @@
+# Security: transport, accounts, keys, storage
+
+What is implemented and checked (tests, and the network test of
+docs/cloud.md), and what is not.
+
+## Transport between the phones and the server
+
+- **TLS only.** Caddy terminates HTTPS with a Let's Encrypt certificate
+  (TLS 1.2 and 1.3; the network test saw TLS 1.3), redirects HTTP to HTTPS
+  (308) and sends HSTS (`max-age=31536000`), `X-Content-Type-Options:
+  nosniff`, `Referrer-Policy: no-referrer`, no `Server` header, and refuses
+  request bodies over 10 MB before they reach the server. The app
+  server listens on 127.0.0.1:8800 only; the security group opens 80 and
+  443 (and 22 only for `vm.access = "ssh"`).
+- **The app trusts only the expected CAs** (`mobile/plugins/withNetworkSecurity.js`):
+
+  | Platform | What the app enforces |
+  |---|---|
+  | Android | `network_security_config.xml`: the server names in `FOLLOW_SERVERS` must chain to one of the pinned CA keys until `FOLLOW_PIN_EXPIRATION` (default 2028-12-31, after which Android stops enforcing them so a never-updated app keeps working); user-installed CAs are not trusted; plain HTTP is refused except to `http://` servers in the list (development) |
+  | iOS 14+ | `NSPinnedDomains` with the same CA keys (`NSPinnedCAIdentities`); `NSAllowsArbitraryLoads` off; exceptions only for `http://` servers in the list |
+  | HarmonyOS | `network_config.json`: no user-installed CA is trusted (`trust-global-user-ca`, `trust-current-user-ca` false); plain HTTP refused except to `http://` servers in the list. No pin-set: HarmonyOS matches pins against the server's own key, and Caddy makes a new key at every renewal (about every 60 days), so a pinned app would stop working |
+
+  The pins are the SPKI SHA-256 of Let's Encrypt's roots, read from
+  letsencrypt.org on 2026-12-08; the test server's chain (leaf ← YE2 ← Root
+  YE ← ISRG Root X2 ← ISRG Root X1) contains them:
+
+  | CA | SPKI SHA-256 (base64) |
+  |---|---|
+  | ISRG Root X1 | `C5+lpZ7tcVwmwQIMcRtPbsQtWLABXhQzejna0wHFr8M=` |
+  | ISRG Root X2 | `diGVwiVYbubAI3RW4hB9xU8e/CH2GnkuvVFZE8zmgzI=` |
+  | ISRG Root YE | `sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=` |
+  | ISRG Root YR | `fk6IOKit1ild5647BH06ujSIq5XbCgqlbYl6ANhhi88=` |
+
+  Pinning CAs rather than the server's key survives renewals; it fails only
+  if the server moves to another CA, which then needs an app release with
+  new `FOLLOW_PINS` first. `cloud_test.py` prints the server's leaf pin and
+  `openssl s_client -showcerts` shows the chain.
+
+  What this stops: reading or changing the traffic with a proxy and a
+  user-installed CA (Charles, mitmproxy), and a certificate from a CA that
+  is not Let's Encrypt. What it does not stop: a rooted or jailbroken phone
+  whose app is hooked, or a copied token used from another place until it
+  is revoked (below). Sensitive data is not encrypted a second time in the
+  app layer; the signals reach every paying member anyway.
+- **The WebSocket** is `wss://` on the same origin and certificate.
+
+## Accounts and sessions
+
+- Passwords: scrypt (N=2^14, r=8, p=1, 16-byte salt). A changed or reset
+  password logs the account out everywhere (`token_version`).
+- Tokens: HMAC-SHA256 over the user id, the token version, the device id and
+  the issue time, valid `FOLLOWAPP_TOKEN_TTL_DAYS` (30). A token works only
+  while its device is bound to the account: unbinding a device in the admin
+  console (or lowering the device limit, which keeps the most recently used
+  devices) logs that device out on its next request.
+- Login keys (fingerprint login): 32 random bytes per device, stored on the
+  server as HMAC-SHA256 under `FOLLOWAPP_SECRET` over the user, the device,
+  the token version and the key. The app keeps the key in the secure store
+  and uses it only after the phone's fingerprint or face check. It works
+  only on its device while that device is bound; a password reset (new
+  token version), unbinding the device, a new key or `DELETE
+  /api/login-key` ends it, and failed tries count towards the lockout.
+- One phone per member: every tier but `reseller` binds one device; a login
+  from another device is refused (409 `device_limit`) until the trader
+  unbinds the old one.
+- Login: five wrong passwords lock the account for 15 minutes.
+- Verification codes (registration, login without the password, password reset): six digits from
+  `secrets.randbelow`, stored as HMAC-SHA256 under `FOLLOWAPP_SECRET`,
+  valid 10 minutes, burnt after five wrong tries, one per minute and ten a
+  day per account, 30 an hour per IP; 20 registrations a day per IP; one
+  trial per device id. A reset for an unknown account answers like a known
+  one and sends nothing.
+- `/api/me` returns only what a member may see; the admin's notes, the
+  address and the referral stay in `/admin/users`.
+- All admin writes, logins, failed logins, bindings, refused devices, code
+  sends and key changes go to the audit trail with time and IP.
+
+## API keys
+
+`/admin/keys` makes keys of three scopes; the key is shown once, the server
+keeps its SHA-256 (in snapshots too) and when it was last used:
+
+| Scope | For | May |
+|---|---|---|
+| `publish` | the quant system | publish and retract tickets, read tickets, positions, acks, stock search and quotes; nothing about members |
+| `member` | a reseller's own systems (the user must be a `reseller`) | the member API (`/api/signals`, `/api/watch`, `/api/positions`, `/api/quotes`, `/ws`) without a device; stops working when the user is no longer a reseller or is disabled |
+| `admin` | automation that needs everything | what the admin token may |
+
+Revoking a key (`followapp-admin keys revoke ID`, the web console) takes
+effect on the next request. The audit trail names the key that published a
+ticket (`key:1 quant`).
+
+## Storage
+
+- **The database** is SQLite (WAL) at `/var/lib/followapp/followapp.db` on
+  the VM's cloud disk, in a directory only the `followapp` service user can
+  read (0700; `UMask=0077`; the systemd unit has `ProtectSystem=strict`,
+  `ProtectHome`, `PrivateTmp`, `NoNewPrivileges`). Enough for thousands of
+  members; TencentDB would cost from about 100 CNY a month and add little at
+  this size. What it holds: members (phone or email, name, tier, expiry,
+  device limit, address, notes), their bound devices, payments, partners,
+  tickets and receipts, the members' picks, the last 12 monthly statements,
+  API keys and the audit trail. Secrets only as hashes: passwords (scrypt),
+  verification codes and login keys (HMAC-SHA256 under `FOLLOWAPP_SECRET`),
+  API keys (SHA-256); tokens are not stored at all. Phone numbers, emails
+  and addresses are in plain text inside the database (field encryption:
+  not done yet, below).
+- **Off-server backups**: the server encrypts every snapshot itself
+  (AES-256-GCM over gzip, `FOLLOWAPP_BACKUP_KEY`, a random 32-byte key) and
+  puts it in the private COS bucket `followapp-backup-<APPID>` in
+  ap-guangzhou, another region than the server, after a change (at most
+  once per `FOLLOWAPP_BACKUP_INTERVAL_SECONDS`) and hourly. The bucket only
+  holds ciphertext; it is versioned, backups expire after 365 days, replaced
+  or deleted versions after 90. The server's CAM user may only add objects
+  under `backups/`: a stolen server can neither read the backups nor remove
+  or silently replace an older one.
+- **Restore**: download a backup (`tccli cos download` or the console, or
+  the `followapp-ops` key), `followapp-admin backup-decrypt FILE >
+  snapshot.json`, then `followapp-admin restore --snapshot snapshot.json`
+  on a new server started with the same `FOLLOWAPP_SECRET`.
+- **Keys to keep offline**: `deploy/cloud/local/backup.key` (without it no
+  backup can be read), `server-<env>.env` (`FOLLOWAPP_SECRET`, the admin
+  token), `android-release.jks` with `android-release.env` (without them no
+  APK updates an installed one), `harmony-release.p12` with `.env`, `.cer`
+  and `.p7b`. They are in the git-ignored `deploy/cloud/local/` (mode 600) on
+  the build machine only; `make local-backup` puts the whole folder into a
+  password-protected 7z for a USB drive or a second disk. The CAM / RAM keys
+  and the VM state in it can be made again.
+- **The admin console's mirror** (`~/.followapp/backup/` on the trader's PC)
+  holds plaintext snapshots with password hashes and addresses: keep that PC
+  and its disk encrypted.
+
+## Cloud credentials
+
+The build machine's tccli runs with the account's own key; nothing in this
+repository reads it, and no server gets it. The server gets the key of the
+CAM user `followapp-server` (no console login): `cos:PutObject` on
+`backups/*`, `ses:SendEmail`, `sms:SendSms`. The owner's tools use
+`followapp-ops`: the bucket's versioning and lifecycle, listing and reading
+backups, no delete. `deploy/cloud/infra.py storage up` makes both (docs/cloud.md).
+SMS codes go through Aliyun with the key of the RAM user `followapp-sms`
+(no console login), whose only permission is `dypns:SendSmsVerifyCode`;
+the build machine's aliyun CLI is logged in as the owner, `infra.py sms up`
+makes the user.
+
+## Not done yet
+
+- Field-level encryption of phone numbers and emails in the database.
+- Operator accounts: the web console uses the one admin token (on the
+  trader's PC, never in a browser).
+- Device attestation (Play Integrity, App Attest, HarmonyOS Device
+  Certification) and request signing with a key in the phone's keystore.
+- SMS codes (registration and login by phone) through Aliyun: the sender
+  and the RAM user are done and Aliyun accepts the signed request, but the
+  account has not enabled 号码认证服务 yet (`isv.PRODUCT_UN_SUBSCRIPT`,
+  2026-12-09). Email codes work: SES identity, sender and templates
+  approved on 2026-12-08 (docs/cloud.md).
