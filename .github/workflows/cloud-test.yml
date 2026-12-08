@@ -1,0 +1,37 @@
+# The network test of a deployed test server (deploy/cloud/cloud_test.py) from
+# GitHub's machines, which reach it as any phone on the internet does: make
+# cloud-test puts the server's admin token in the CLOUD_TEST_ADMIN_TOKEN secret,
+# dispatches this with the server's address and follows the run (docs/cloud.md).
+name: cloud-test
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: the test server, https://test-<vm>.dragon-quant0.site
+        required: true
+
+permissions:
+  contents: read
+
+concurrency: cloud-test
+
+jobs:
+  network:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CLOUD_TEST_URL: ${{ inputs.url }}
+    steps:
+      # the admin token goes to this address only
+      - name: check the address
+        run: '[[ "$CLOUD_TEST_URL" =~ ^https://[a-z0-9-]+\.dragon-quant0\.site$ ]]'
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.13.12"
+      - run: uv sync --frozen
+      - name: network test
+        env:
+          CLOUD_TEST_ADMIN: ${{ secrets.CLOUD_TEST_ADMIN_TOKEN }}
+        run: uv run --frozen --no-progress python deploy/cloud/cloud_test.py
