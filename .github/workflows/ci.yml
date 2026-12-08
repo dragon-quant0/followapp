@@ -1,0 +1,80 @@
+# Tests of the server, the cloud tools and the app (its core and the web build), and the
+# end-to-end tests of the console and the web app in a browser.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  server:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.13.12"
+      - run: uv sync --frozen --group test
+      - run: uv run --frozen --group test pytest -q
+
+  cloud:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.13.12"
+      # the project's environment, as make cloud-* runs infra.py: it reads the backups with
+      # followapp.server.backup
+      - run: uv run --frozen python -m unittest -q infra_test
+        working-directory: deploy/cloud
+      - run: shellcheck deploy/cloud/cloud.sh
+
+  mobile:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - name: The web app builds
+        run: CI=1 npx expo export --platform web --output-dir dist-web && test -f dist-web/sw.js
+
+  # the console and the web app in a browser against a server of this commit (e2e/, docs/testing.md)
+  e2e:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.13.12"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - name: The web app
+        working-directory: mobile
+        run: npm ci && CI=1 npx expo export --platform web --output-dir dist-web
+      - run: uv sync --frozen --group e2e
+      - run: uv run --frozen --group e2e playwright install --with-deps chromium
+      - run: uv run --frozen --group e2e pytest e2e -q
+      - name: Screenshots of the failed tests
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-results
+          path: e2e/results/
+          if-no-files-found: ignore
