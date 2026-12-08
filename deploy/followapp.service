@@ -1,0 +1,25 @@
+[Unit]
+Description=followapp follow-trade signal server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=followapp
+WorkingDirectory=/opt/followapp
+EnvironmentFile=/etc/followapp.env
+ExecStart=/opt/followapp/.venv/bin/followapp-server --host 127.0.0.1 --port 8800
+Restart=always
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/var/lib/followapp
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target
