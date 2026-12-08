@@ -1,0 +1,16 @@
+# /etc/caddy/Caddyfile: HTTPS certificate and WebSocket proxying are automatic.
+# deploy/cloud/cloud.sh writes the same for the cloud VMs.
+follow.example.com {
+    # the largest request is a restore of a snapshot (kilobytes today)
+    request_body {
+        max_size 10MB
+    }
+    encode zstd gzip
+    header {
+        Strict-Transport-Security "max-age=31536000"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+        -Server
+    }
+    reverse_proxy 127.0.0.1:8800
+}
