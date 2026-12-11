@@ -1,0 +1,173 @@
+{
+  "meta": {
+    "task": "1",
+    "at": "2026-12-11T16:21:25+00:00",
+    "system": "Linux 7.0.0-44-generic",
+    "python": "3.14.4",
+    "passed": 29,
+    "failed": 3,
+    "skipped": 0
+  },
+  "results": [
+    {
+      "check": "TLS certificate",
+      "ok": false,
+      "detail": "TimeoutError: _ssl.c:1063: The handshake operation timed out"
+    },
+    {
+      "check": "health",
+      "ok": true,
+      "detail": "revision 44, p50 2824 ms"
+    },
+    {
+      "check": "web app page",
+      "ok": true,
+      "detail": "HTTP 200"
+    },
+    {
+      "check": "app config",
+      "ok": true,
+      "detail": "HTTP 200"
+    },
+    {
+      "check": "console page",
+      "ok": true,
+      "detail": "HTTP 200"
+    },
+    {
+      "check": "console security headers",
+      "ok": true,
+      "detail": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src"
+    },
+    {
+      "check": "console files",
+      "ok": true,
+      "detail": "14 files"
+    },
+    {
+      "check": "console refuses other files",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "signed out before",
+      "ok": true,
+      "detail": "HTTP 401 {'code': 'console_signed_out', 'since': None}"
+    },
+    {
+      "check": "wrong password refused",
+      "ok": true,
+      "detail": "HTTP 401 console_login_failed"
+    },
+    {
+      "check": "sign in",
+      "ok": true,
+      "detail": "HTTP 200"
+    },
+    {
+      "check": "cookie flags",
+      "ok": true,
+      "detail": "HttpOnly, Secure, SameSite=strict, Path=/admin"
+    },
+    {
+      "check": "session",
+      "ok": true,
+      "detail": "HTTP 200"
+    },
+    {
+      "check": "overview",
+      "ok": true,
+      "detail": "revision 44"
+    },
+    {
+      "check": "stock search gzmt",
+      "ok": true,
+      "detail": "600519.XSHG 贵州茅台 1542.0, 3416 ms"
+    },
+    {
+      "check": "stock search 600519",
+      "ok": true,
+      "detail": "600519.XSHG 贵州茅台 1542.0, 2662 ms"
+    },
+    {
+      "check": "stock search ndsd",
+      "ok": true,
+      "detail": "300750.XSHE 宁德时代 206.34, 2734 ms"
+    },
+    {
+      "check": "stock search without match",
+      "ok": true,
+      "detail": "HTTP 200"
+    },
+    {
+      "check": "cookie alone does nothing",
+      "ok": true,
+      "detail": "HTTP 401"
+    },
+    {
+      "check": "no snapshot from the console",
+      "ok": true,
+      "detail": "HTTP 401"
+    },
+    {
+      "check": "second sign-in",
+      "ok": true,
+      "detail": "ended the first: True"
+    },
+    {
+      "check": "first browser signed out",
+      "ok": true,
+      "detail": "HTTP 401 console_replaced"
+    },
+    {
+      "check": "sign out",
+      "ok": true,
+      "detail": "logout HTTP 200, then 401"
+    },
+    {
+      "check": "manual: console in a browser",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "manual: console device limit",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "manual: console stock picker",
+      "ok": true,
+      "detail": "y"
+    },
+    {
+      "check": "manual: apk installed",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "manual: refresh button",
+      "ok": false,
+      "detail": "app端显示“刷新会员状态”，但是网页端不现实，而且点了都不刷新。"
+    },
+    {
+      "check": "manual: fingerprint login",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "manual: kline",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "check": "manual: notifications",
+      "ok": true,
+      "detail": "已登录，App关闭时也能受到通知。"
+    },
+    {
+      "check": "manual: push end to end",
+      "ok": false,
+      "detail": "打开app时才能受到通知，关闭app时无法受到通知。"
+    }
+  ]
+}
