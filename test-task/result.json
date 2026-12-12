@@ -1,0 +1,99 @@
+{
+  "meta": {
+    "passed": 12,
+    "failed": 0,
+    "skipped": 0,
+    "task": "2",
+    "at": "2026-12-12T10:07:00+00:00",
+    "system": "Linux 7.0.0-44-generic",
+    "python": "3.12.16"
+  },
+  "tests": [
+    {
+      "test": "test_console::test_sign_in_wrong_password_language_and_one_session[chromium]",
+      "outcome": "passed",
+      "seconds": 27.9,
+      "message": ""
+    },
+    {
+      "test": "test_console::test_stock_suggestions_are_clickable[chromium]",
+      "outcome": "passed",
+      "seconds": 18.5,
+      "message": ""
+    },
+    {
+      "test": "test_console::test_publish_watch_and_trade_tickets[chromium]",
+      "outcome": "passed",
+      "seconds": 25.5,
+      "message": ""
+    },
+    {
+      "test": "test_console::test_tier_names_follow_the_language_and_dates_fit[chromium]",
+      "outcome": "passed",
+      "seconds": 81.9,
+      "message": ""
+    },
+    {
+      "test": "test_console::test_plans_have_seats_and_any_picture_is_a_qr_code[chromium]",
+      "outcome": "passed",
+      "seconds": 19.4,
+      "message": ""
+    },
+    {
+      "test": "test_console::test_reports_show_the_demo_revenue_and_csv_follows_the_language[chromium]",
+      "outcome": "passed",
+      "seconds": 18.4,
+      "message": ""
+    },
+    {
+      "test": "test_webapp::test_swiping_moves_between_the_tabs[chromium]",
+      "outcome": "passed",
+      "seconds": 15.2,
+      "message": ""
+    },
+    {
+      "test": "test_webapp::test_trade_steps_show_the_price_before_the_position[chromium]",
+      "outcome": "passed",
+      "seconds": 12.3,
+      "message": ""
+    },
+    {
+      "test": "test_webapp::test_a_pick_asks_for_its_position_and_four_is_the_most[chromium]",
+      "outcome": "passed",
+      "seconds": 12.3,
+      "message": ""
+    },
+    {
+      "test": "test_webapp::test_refreshing_the_account_says_when[chromium]",
+      "outcome": "passed",
+      "seconds": 7.4,
+      "message": ""
+    },
+    {
+      "test": "test_webapp::test_the_kline_drags_to_earlier_days[chromium]",
+      "outcome": "passed",
+      "seconds": 13.2,
+      "message": ""
+    },
+    {
+      "test": "test_webapp::test_the_plans_show_their_seats[chromium]",
+      "outcome": "passed",
+      "seconds": 13.4,
+      "message": ""
+    }
+  ],
+  "output_tail": [
+    "............                                                             [100%]",
+    "=============================== warnings summary ===============================",
+    "e2e/test_console.py::test_sign_in_wrong_password_language_and_one_session[chromium]",
+    "  /home/carlos/code/dragon-quant0/followapp/.venv/lib/python3.12/site-packages/_pytest/fixtures.py:1392: PytestRemovedIn10Warning: Session-scoped fixtures defined as instance methods are deprecated.",
+    "  Instance attributes set in the 'base_url' fixture will NOT be visible to test methods,",
+    "  as each test gets a new instance while the fixture runs only once per class.",
+    "  Use a @classmethod decorator below @pytest.fixture and set attributes on cls instead.",
+    "  See https://docs.pytest.org/en/stable/deprecations.html#class-scoped-fixture-as-instance-method",
+    "    fixturefunc = resolve_fixture_function(fixturedef, request)",
+    "",
+    "-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
+    "12 passed, 1 warning in 265.41s (0:04:25)"
+  ]
+}
