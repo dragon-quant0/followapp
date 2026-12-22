@@ -1,0 +1,7 @@
+# kario-tcloud copied into kario_tcloud/ beside this file by its vendor.py, pinned: its repository,
+# the commit, its VERSION, the SHA-256 of the files (python3 -m kario_tcloud.vendored checks the
+# copy against it)
+url=https://github.com/kario-os/kario-tcloud.git
+commit=f2c14d74c984d7a04c4cc05ada19f19abf091fdd
+version=0.1.0
+files=bf2e0c460d578b7c9aa3eafeddb223deaa74893f8dd40ffabc9babf5370760d1
