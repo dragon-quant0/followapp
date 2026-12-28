@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Revenue share</title>
+<link rel="stylesheet" href="static/admin.css">
+<script type="module" src="static/js/share.js"></script>
+</head>
+<body>
+<header>
+  <strong>Revenue share</strong>
+  <span id="share-status"></span>
+</header>
+<main>
+  <div class="card">
+    <h3>Revenue share</h3>
+    <p class="hint">Each month's payments, less the partners' commissions and the running costs, are shared by the split that holds for the month. The amounts are those of the members' orders and of the plans' prices when paid; this page only reads them.</p>
+    <div class="filters"><select id="share-month" title="Month"></select></div>
+    <div id="share-report"><p class="muted">loading…</p></div>
+  </div>
+  <div class="card">
+    <h3>Splits</h3>
+    <div id="share-history"></div>
+  </div>
+</main>
+</body>
+</html>

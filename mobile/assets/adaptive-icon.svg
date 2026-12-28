@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="red" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ff5a5f"/>
+      <stop offset="1" stop-color="#d91a2a"/>
+    </linearGradient>
+  </defs>
+  <!-- icon.svg's candles at 75%: Android crops an adaptive icon to a circle of
+       two thirds of its width -->
+  <g fill="url(#red)" transform="translate(512 512) scale(0.75) translate(-512 -502)">
+    <rect x="275" y="505" width="22" height="310" rx="11"/>
+    <rect x="211" y="560" width="150" height="210" rx="16"/>
+    <rect x="501" y="360" width="22" height="365" rx="11"/>
+    <rect x="437" y="420" width="150" height="260" rx="16"/>
+    <rect x="727" y="190" width="22" height="450" rx="11"/>
+    <rect x="663" y="255" width="150" height="335" rx="16"/>
+  </g>
+</svg>

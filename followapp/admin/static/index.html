@@ -1,0 +1,378 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="ui-token" content="__UI_TOKEN__">
+<meta name="console" content="__CONSOLE__">
+<meta name="build" content="__BUILD__">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>followapp admin</title>
+<link rel="stylesheet" href="static/admin.css">
+<script type="module" src="static/js/main.js"></script>
+</head>
+<body>
+<header>
+  <strong>followapp admin</strong>
+  <nav>
+    <button data-tab="signals" class="active">Signals</button>
+    <button data-tab="users">Users<span id="users-badge"></span></button>
+    <button data-tab="partners">Partners</button>
+    <button data-tab="plans">Plans &amp; payment</button>
+    <button data-tab="orders">Orders<span id="orders-badge"></span></button>
+    <button data-tab="reports">Reports</button>
+    <button data-tab="shares">Revenue share</button>
+    <button data-tab="keys" data-local>API keys</button>
+    <button data-tab="about">About</button>
+  </nav>
+  <span id="status">…</span>
+  <select id="lang" title="Language"><option value="en">English</option><option value="zh">中文</option></select>
+  <button id="logout" data-hosted>Sign out</button>
+</header>
+
+<div id="login-screen" hidden>
+  <form id="login-form" class="card login">
+    <h2>followapp admin</h2>
+    <label>User <input name="user" autocomplete="username" required></label>
+    <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+    <button type="submit" class="primary">Sign in</button>
+    <p id="login-message" class="bad"></p>
+    <p class="muted">One person at a time: signing in here signs the console out everywhere else.</p>
+  </form>
+</div>
+
+<main>
+  <section id="signals" class="active">
+    <div class="card nofold">
+      <h3>Capital band</h3>
+      <p class="hint">Each band is a portfolio of its own: its tickets, positions and statements reach only its members. Pick the band you work on: the tickets published here are for it. What a band's money can take, smaller accounts can take too, so a ticket may also go to the smaller bands ticked (a ticket each), never to a larger one. The number: its members with access.</p>
+      <div class="filters" id="signal-bands"></div>
+      <p class="hint" id="band-audience"></p>
+    </div>
+    <div class="cols">
+      <div class="card">
+        <h3>Watch pool (expires automatically)</h3>
+        <p class="hint">1. Type a stock code or its pinyin initials and click the stock in the list. Add as many stocks as you like.</p>
+        <p class="hint">2. Set how many days they stay in the pool, then publish them together.</p>
+        <form id="watch-form" class="grid grid8">
+          <label class="search s6">Add stock
+            <input id="watch-search" placeholder="gzmt / 600519 / cybetf" autocomplete="off">
+            <div class="suggest" id="watch-suggest"></div></label>
+          <label class="s2">Trading days <input name="days" type="number" min="1" max="60" value="5"></label>
+          <table class="items"><tbody id="watch-items"><tr><td class="muted">no stock added yet</td></tr></tbody></table>
+          <div class="ticks s5"><span class="muted">Also to the smaller bands</span> <span id="watch-bands"></span></div>
+          <div class="actions inline s3"><button type="submit" class="primary">Publish watch list</button></div>
+        </form>
+        <p class="muted">A stock leaves the pool by itself at 15:00 on its last day; a follow ticket on it marks it as followed.</p>
+      </div>
+      <div class="card">
+        <h3>Follow / exit ticket</h3>
+        <p class="hint">1. Type a stock code or its pinyin initials and click the stock in the list.</p>
+        <p class="hint">2. Choose the action and the position the account holds after it, then publish. An empty price means the live price.</p>
+        <form id="trade-form" class="grid grid8">
+          <label class="search s5">Stock
+            <input id="trade-search" placeholder="gzmt / 600519" autocomplete="off">
+            <div class="suggest" id="trade-suggest"></div></label>
+          <div class="picked s3" id="trade-picked">no stock picked</div>
+          <input type="hidden" name="code"><input type="hidden" name="name">
+          <label class="s2">Action <select name="action">
+            <option value="follow">follow: open a position</option><option value="add">add: raise the position</option>
+            <option value="reduce">reduce: lower the position</option><option value="clear">clear: sell all</option>
+          </select></label>
+          <label class="s3">Position after it, % of the account <input name="position_pct" type="number" step="0.1" min="0" max="100" value="30"></label>
+          <label class="s3">Price <input name="price_ref" type="number" step="0.001" min="0" placeholder="live price"></label>
+          <label class="wide">Note for members (optional) <input name="note"></label>
+          <div class="ticks s5"><span class="muted">Also to the smaller bands</span> <span id="trade-bands"></span></div>
+          <div class="actions inline s3"><button type="submit" class="primary">Publish</button></div>
+        </form>
+        <div id="preview" class="muted"></div>
+        <p class="muted">For example: follow 30 opens a position of 30% of the account, add 50 raises it to 50%, reduce 10 lowers it to 10%, clear sells all.</p>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Quant strategies</h3>
+      <p class="hint">The quant system publishes its tickets under a strategy name. Pause a strategy to stop its new tickets reaching the members at once; the tickets already published stay. Resumed, what changed in the meantime follows after the next close.</p>
+      <p class="hint">Each strategy publishes to the one capital band its code names (band="b2" in the JoinQuant client, docs/02_follow_app.md §10.12); it moves to another only once it holds nothing in its band.</p>
+      <table><thead><tr><th>Strategy</th><th>Band</th><th>Tickets</th><th>Last ticket</th><th>State</th><th></th></tr></thead>
+      <tbody id="strategy-rows"></tbody></table>
+    </div>
+    <div class="card">
+      <h3>Open positions</h3>
+      <table><thead><tr><th>Stock</th><th>Position</th><th>Avg entry</th><th>Opened</th><th></th></tr></thead>
+      <tbody id="position-rows"></tbody></table>
+    </div>
+    <div class="card">
+      <h3>Recent signals</h3>
+      <table><thead><tr><th>#</th><th>Time</th><th>Type</th><th>Stock</th><th>Position</th><th>Price</th><th>Result</th><th>Note</th><th></th></tr></thead>
+      <tbody id="signal-rows"></tbody></table>
+    </div>
+  </section>
+
+  <section id="users">
+    <div class="card">
+      <h3>Trial applications</h3>
+      <p class="hint">People apply in the app with the phone number or email they will register with. Approve one and its applicant can register for the trial with a code; nobody gets a code before.</p>
+      <div class="filters" id="application-states"></div>
+      <table><thead><tr><th>Time</th><th>Phone / email</th><th>Name</th><th>Band</th><th>Note</th><th>State</th><th></th></tr></thead>
+      <tbody id="application-rows"></tbody></table>
+    </div>
+    <div class="card">
+      <h3>Add a member</h3>
+      <p class="hint">No password here: the member sets it in the app. Tell them to tap 已通过审核？注册 with this phone number or email, get a code and choose a password; logging in by code works too.</p>
+      <p class="hint">Payment: the plan's price records a payment of the tier's plan at its price and term (the months fields are not used then); none opens the membership for the months given, with no money, and shows it in the revenue share.</p>
+      <p class="muted">Members also register themselves in the app (a trial, once their application is approved); set their tier, expiry and devices in the table below.</p>
+      <form id="user-form" class="grid grid8">
+        <label class="s2">Phone <input name="phone"></label>
+        <label class="s2">Email <input name="email" type="email"></label>
+        <label class="s2">Name <input name="name"></label>
+        <label>Tier <select name="tier" id="tier-select"></select></label>
+        <label>Capital band <select name="band" id="band-select"></select></label>
+        <label>Months <input name="months" type="number" min="1" max="120" placeholder="tier default"></label>
+        <label>or paid until <input name="paid_until" type="date"></label>
+        <label>Payment <select name="paid" id="paid-select"><option value="">none</option><option value="yes">the plan's price</option></select></label>
+        <label>Start <input name="start_on" type="date"></label>
+        <label>Devices (0 = any) <input name="device_limit" type="number" min="0" max="20" placeholder="tier default"></label>
+        <label class="s3">Referred by <select name="referred_by" id="partner-select"></select></label>
+        <label class="s4">Address <input name="address"></label>
+        <label class="s3">Note <input name="note"></label>
+        <div class="actions inline"><button type="submit" class="primary">Add</button></div>
+      </form>
+    </div>
+    <div class="card">
+      <h3>Members</h3>
+      <div class="filters"><select id="member-tier" title="Tier"></select><select id="member-band" title="Capital band"></select>
+        <input id="member-search" type="search" size="30" placeholder="search: phone, email, name, note"></div>
+      <div class="filters" id="member-states"></div>
+      <table><thead><tr><th>#</th><th>Account</th><th>Name</th><th>Tier</th><th>Band</th><th>Status</th><th>Paid until</th><th>Devices</th><th>Access</th><th></th></tr></thead>
+      <tbody id="user-rows"></tbody></table>
+    </div>
+    <div class="card">
+      <h3>Blacklist</h3>
+      <p class="hint">A phone number or email on the blacklist may not apply for the trial, get a registration code or register; a member on it is disabled and logged out, and stays out after being deleted. Members and applications have a blacklist button of their own.</p>
+      <form id="block-form" class="grid grid8">
+        <label class="s2">Phone or email <input name="account" required></label>
+        <label class="s4">Reason (only you see it) <input name="note"></label>
+        <div class="actions inline s2"><button type="submit" class="primary">Add to the blacklist</button></div>
+      </form>
+      <table><thead><tr><th>Time</th><th>Phone / email</th><th>Member</th><th>Reason</th><th></th></tr></thead>
+      <tbody id="block-rows"></tbody></table>
+    </div>
+  </section>
+
+  <section id="partners">
+    <div class="card">
+      <h3>Add a partner</h3>
+      <form id="partner-form" class="grid grid8">
+        <label class="s2">Name <input name="name" required></label>
+        <label class="s2">Kind <select name="kind"><option value="customer">customer (existing member)</option><option value="team">team</option><option value="platform">platform</option></select></label>
+        <label>Member id <input name="user_id" type="number" min="1"></label>
+        <label>Commission % <input name="commission_pct" type="number" step="0.1" min="0" max="100" value="10"></label>
+        <label class="s2">Contact <input name="contact"></label>
+        <label class="s7">Note <input name="note"></label>
+        <div class="actions inline"><button type="submit" class="primary">Add</button></div>
+      </form>
+    </div>
+    <div class="card">
+      <h3>Partners</h3>
+      <div class="filters"><span class="filters" id="partner-kinds"></span>
+        <input id="partner-search" type="search" size="24" placeholder="search: name, contact, note"></div>
+      <table><thead><tr><th>#</th><th>Name</th><th>Kind</th><th>Member</th><th>Commission</th><th>Contact</th><th>Note</th><th></th></tr></thead>
+      <tbody id="partner-rows"></tbody></table>
+    </div>
+  </section>
+
+  <section id="plans">
+    <div class="card">
+      <h3>Capital bands</h3>
+      <p class="hint">Members choose a band when they apply and move only with your approval. Each band is a portfolio of its own (Signals). Seats: members at most (0 = no limit); taken: members paid up and approved applications; when it is full, no new member joins it. Unticked: not offered to new members.</p>
+      <table><thead><tr><th>Key</th><th>Name</th><th>Sort</th><th>Seats (0 = no limit)</th><th>Taken</th><th>Members of the band</th><th>Offered</th><th></th></tr></thead>
+      <tbody id="band-rows"></tbody></table>
+      <div class="actions"><span class="muted" id="bands-dirty"></span><button type="button" id="bands-save" class="primary" disabled>Save changes</button></div>
+      <form id="band-form" class="grid grid8">
+        <label class="s2">New band <input name="label" required maxlength="30" placeholder="1000万以上"></label>
+        <label>Seats <input name="capacity" type="number" min="0" max="100000" value="0"></label>
+        <div class="actions inline"><button type="submit" class="primary">Add</button></div>
+      </form>
+    </div>
+    <div class="card">
+      <h3>Trial, devices and payment</h3>
+      <p class="muted">What the app shows a member who wants to buy or renew. Members pay you directly (a payment QR code or the instructions below), then file an order in the app; you confirm it under Orders once the money arrived.</p>
+      <p class="muted">The app's 开通 / 续费 page (the plans, the prices, how to pay) is hidden until you show it: on every device here, or on one device in a member's Devices. Hidden, a member whose time ran out is told to contact you.</p>
+      <form id="settings-form" class="grid">
+        <label class="check wide"><input name="plans_in_app" type="checkbox"> Show 开通 / 续费 in the app on every device</label>
+        <label>Trial days <input name="trial_days" type="number" min="1" max="365" required></label>
+        <label>Phone changes / 30 days (0 = only you unbind) <input name="device_swaps_per_month" type="number" min="0" max="30" required></label>
+        <label>Hours to confirm an order, tickets meanwhile (0 = none) <input name="order_grace_hours" type="number" min="0" max="72" required></label>
+        <label>Contact <input name="contact" size="32" placeholder="WeChat: ..."></label>
+        <label class="wide">How to pay <textarea name="payment_note" rows="3" placeholder="扫码付款，备注账号；付款后在 app 里提交订单"></textarea></label>
+        <label>Payment QR code (a picture or a screenshot; made smaller by itself) <input id="qr-file" type="file" accept="image/*"></label>
+        <div class="wide"><img id="qr-preview" class="qr" alt="" hidden><button type="button" id="qr-remove" class="act danger" hidden>remove QR code</button></div>
+        <div class="actions"><button type="submit" class="primary">Save</button></div>
+      </form>
+    </div>
+    <div class="card">
+      <h3>Plans</h3>
+      <p class="muted">A plan is on sale in the app once enabled. An order keeps the price and term it was filed with. Seats: how many paying members the tier takes at most (0 = no limit); when it is full, new buyers are refused and its members still renew.</p>
+      <table><thead><tr><th>Tier</th><th>Label</th><th>Price</th><th>Months</th><th>Devices (0 = any)</th><th>Seats (0 = no limit)</th><th>Taken</th><th>On sale</th><th>Note for members</th><th>Sort</th></tr></thead>
+      <tbody id="plan-rows"></tbody></table>
+      <div class="actions"><span class="muted" id="plans-dirty"></span><button type="button" id="plans-save" class="primary" disabled>Save changes</button></div>
+    </div>
+  </section>
+
+  <section id="orders">
+    <div class="card">
+      <h3>Orders</h3>
+      <p class="hint">Members file orders in the app (开通 / 续费): they choose a plan, pay you the amount it shows as Plans &amp; payment says, and file the order with that amount and a note on how they paid. When the money has arrived, confirm it: the membership is extended by the plan and the payment recorded at the order's amount, which goes into the reports and the revenue share. Otherwise reject it with a reason the member sees. A member who paid without filing an order: renew them on the Users tab, by terms of their plan.</p>
+      <div class="filters"><span class="filters" id="order-states"></span>
+        <input id="order-search" type="search" size="24" placeholder="search: member, plan, note"></div>
+      <table><thead><tr><th>#</th><th>Filed</th><th>Member</th><th>Plan</th><th>Price</th><th>Member's note</th><th>Status</th><th></th></tr></thead>
+      <tbody id="order-rows"></tbody></table>
+    </div>
+  </section>
+
+  <section id="reports">
+    <div class="card">
+      <h3>Revenue per month</h3>
+      <p class="muted">The payments recorded: members' confirmed orders, and memberships opened or renewed with a payment of their plan (trials count nothing), by the day they were recorded. New: members who paid for the first time.</p>
+      <form id="reports-form" class="row">
+        <label>Months <select name="months"><option>6</option><option selected>12</option><option>24</option></select></label>
+        <button type="button" id="report-csv">Summary CSV</button>
+        <label>Payments of <select name="detail_month" id="report-month"></select></label>
+        <button type="button" id="payments-csv">Payments CSV</button>
+      </form>
+      <table><thead id="report-head"></thead><tbody id="report-rows"></tbody></table>
+    </div>
+    <div class="card">
+      <h3>Monthly statements</h3>
+      <p class="hint">Each capital band's virtual statement of a finished month, what its members see under 月度账单: the return, the trades, and the holdings at the month's last close (from the daily bars). A holding that had no close (no market data then) is counted; the server makes the month again every 10 minutes for 7 days until it has one, and Make again here does it now.</p>
+      <div class="filters"><select id="statement-band" title="Capital band"></select></div>
+      <table><thead><tr><th>Month</th><th>Return</th><th>Fills</th><th>Closed</th><th>Holdings</th><th>Without a close</th><th>Made</th><th></th></tr></thead>
+      <tbody id="statement-rows"></tbody></table>
+    </div>
+  </section>
+
+  <section id="shares">
+    <div class="card">
+      <h3>Revenue share</h3>
+      <p class="hint">Each month's payments, less the partners' commissions and the running costs, are shared by the split that holds for the month. The amounts are those of the members' orders and of the plans' prices when paid. The people who share the revenue see this same report through their read-only links.</p>
+      <div class="filters"><select id="share-month" title="Month"></select></div>
+      <div id="share-report"></div>
+    </div>
+    <div class="card">
+      <h3>Split</h3>
+      <p class="hint">Names and shares adding up to 100%. Saving makes a new split from this month on; the months before keep theirs, and every split stays in the list below.</p>
+      <form id="share-form">
+        <div id="share-rows"></div>
+        <div class="share-add"><button type="button" class="act" id="share-add">+ Add a person</button>
+          <span id="share-total"></span></div>
+        <div class="actions"><label class="inline">Note <input name="note" maxlength="200" size="30"></label>
+          <button type="submit" class="primary" id="share-save">Save the split</button></div>
+      </form>
+      <div id="share-history"></div>
+    </div>
+    <div class="card">
+      <h3>Running costs</h3>
+      <p class="hint">What the service costs to run (the server, the storage bucket) comes out of the revenue before it is shared. A monthly cost is due every month until it is ended; a prepaid one (a year of the server) once. Each month's revenue pays what is due, in the order it fell due; what it cannot pay waits for the next months, so a prepaid year is recovered over as many months as it takes and then no longer deducted. A cost counts from this month on; the months before keep their figures.</p>
+      <table><thead><tr><th>Name</th><th>Kind</th><th>Amount</th><th>From month</th><th>Last month</th><th>Recovered</th><th>Note</th><th></th></tr></thead><tbody id="cost-rows"></tbody></table>
+      <form id="cost-form" class="grid grid8">
+        <label class="s2">Name <input name="name" maxlength="50" required placeholder="server (a year)"></label>
+        <label class="s2">Kind <select name="kind"><option value="monthly">every month</option><option value="prepaid">prepaid once</option></select></label>
+        <label>Amount <input name="amount" type="number" min="0.01" step="0.01" required></label>
+        <label class="s2">Note <input name="note" maxlength="200"></label>
+        <div class="actions inline"><button type="submit" class="primary">Add</button></div>
+      </form>
+    </div>
+    <div class="card">
+      <h3>Read-only links</h3>
+      <p class="hint">For the people who share the revenue: the link opens the report of any month, read only, without the console's password. It is shown once; revoke it when it is no longer needed.</p>
+      <form id="viewer-form" class="grid grid8">
+        <label class="s2">Name <input name="name" maxlength="50" required></label>
+        <div class="actions inline"><button type="submit" class="primary">Create a link</button></div>
+      </form>
+      <table><thead><tr><th>Name</th><th>Created</th><th>Last opened</th><th></th></tr></thead><tbody id="viewer-rows"></tbody></table>
+    </div>
+  </section>
+
+  <section id="keys" data-local>
+    <div class="card">
+      <h3>Keys</h3>
+      <p class="hint">Only here, with the admin token: every key made so far and the members added lately, with who made them. If the console's password may have leaked, change it (make cloud-rotate ROTATE=console: the web console signs out at once), then revoke here the keys and delete or blacklist in Members what you do not recognise.</p>
+      <table><thead><tr><th>#</th><th>Name</th><th>Scope</th><th>For</th><th>Made by</th><th>Prefix</th><th>Created</th><th>Last used</th><th></th></tr></thead>
+      <tbody id="key-rows"></tbody></table>
+    </div>
+    <div class="card">
+      <h3>Members added in the last 30 days</h3>
+      <table><thead><tr><th>Added</th><th>#</th><th>Account</th><th>Name</th><th>Tier</th><th>Added by</th><th>Access</th><th></th></tr></thead>
+      <tbody id="recent-member-rows"></tbody></table>
+    </div>
+    <div class="card">
+      <h3>New API key</h3>
+      <p class="muted">Keys are for programs, not people (the console's sign-in is not a key). publish: the quant system (the JoinQuant strategy; make cloud-key makes one) publishes tickets and nothing else. admin: everything the admin token does, backups included; rarely needed. A reseller's key is made in its panel (Members), a read-only link of the revenue share in that tab. A key is shown once.</p>
+      <form id="key-form" class="grid grid8">
+        <label class="s2">Name <input name="name" required placeholder="quant"></label>
+        <label class="s2">Scope <select name="scope"><option value="publish">publish</option><option value="admin">admin</option></select></label>
+        <div class="actions inline"><button type="submit" class="primary">Create</button></div>
+      </form>
+    </div>
+  </section>
+
+  <section id="about">
+    <div class="card nofold">
+      <h3>About</h3>
+      <p class="hint">The server and what it uses. The header shows only what needs a look (no plan on sale, the day's codes nearly used up, push or backup failing); the details are here. The server backs itself up, encrypted, to the cloud storage bucket after every change; whoever runs the server restores it.</p>
+      <div class="facts" id="about-facts"></div>
+    </div>
+    <div class="card" data-local>
+      <h3>Backup on this computer</h3>
+      <p id="backup-info">…</p>
+      <div class="actions"><button type="button" id="backup-now" class="primary">Back up now</button></div>
+      <p class="muted">The local backup is refreshed after every change. If the server is lost, start a new one with the same FOLLOWAPP_SECRET and restore the backup from the command line (followapp-admin restore).</p>
+    </div>
+    <div class="card guide">
+      <h3>How to use the console</h3>
+      <p>The console runs the service: the members, their payments, the signals they get. Every change is saved on the server at once and backed up.</p>
+      <h4>Every day</h4>
+      <ul>
+        <li>Orders: a member who paid files an order with the amount. Check that the money arrived, then confirm it (the membership is extended) or reject it with a reason. The tab's number counts the orders waiting; red ones are past the hours to confirm.</li>
+        <li>Members: the trial applications are on top. Approve or reject them; an approved visitor registers in the app and starts the trial.</li>
+        <li>A member's request to move to another capital band shows in its row: approve or reject it.</li>
+      </ul>
+      <h4>Signals</h4>
+      <ul>
+        <li>First pick at the top the capital band you publish for; a ticket can also go to the smaller bands ticked.</li>
+        <li>Watch pool: add stocks (a code or the pinyin initials) and the trading days they stay, then publish. Follow / exit ticket: a stock, the action, the position after it and the price (empty: the live price), then publish. The members' phones get it at once.</li>
+        <li>A wrong ticket: retract it in Recent signals (a stock's latest only); the members are told.</li>
+        <li>Quant strategies publish by themselves; one can be paused in Quant strategies.</li>
+      </ul>
+      <h4>Members and resellers</h4>
+      <ul>
+        <li>Manage opens a member: profile (tier, status, expiry, devices allowed), renewal (paid terms of its plan, or months without a payment), devices (unbind a lost phone), payments and audit trail.</li>
+        <li>Blacklisting logs a member out for good and keeps its phone and email from coming back; deleting cannot be undone (its payments stay in the reports).</li>
+        <li>Resellers: set the tier to reseller, then in the member's API keys tick the bands and create the key. Save the guide offered with it and send both to the reseller. A new key replaces the old one at once.</li>
+      </ul>
+      <h4>Money</h4>
+      <ul>
+        <li>Plans &amp; payment: the prices, the seats, the payment QR code, the contact and the hours to confirm an order.</li>
+        <li>Reports: each month's revenue by kind and tier; both tables export to CSV.</li>
+        <li>Revenue share: who shares the revenue and by how much, from this month on (the months before keep their split). A read-only link lets one of them see the report without the console; revoke it when it is no longer needed, and it no longer opens.</li>
+      </ul>
+      <h4>Signing in</h4>
+      <ul>
+        <li>One sign-in at a time: signing in somewhere else signs this browser out and says so. Sign out when you are done on a computer that is not yours.</li>
+        <li>Keep the password to yourself; if it may have leaked, have it changed at once: the sign-in with the old one ends immediately.</li>
+        <li>Changes from elsewhere (an order, an application, a quant ticket) show here within a second.</li>
+      </ul>
+    </div>
+  </section>
+</main>
+<div id="modal" class="overlay"><div class="box wide" role="dialog">
+  <div class="box-head"><h3 id="modal-title"></h3><button type="button" class="x" id="modal-close" title="Close">×</button></div>
+  <div class="box-body" id="modal-body"></div>
+</div></div>
+<div id="dialog" class="overlay"><form class="box" id="dialog-form" role="dialog">
+  <div class="box-head"><h3 id="dialog-title"></h3><button type="button" class="x" id="dialog-x" title="Close">×</button></div>
+  <div class="box-body"><p id="dialog-text"></p><div id="dialog-fields"></div><p class="error" id="dialog-error"></p></div>
+  <div class="box-foot"><button type="button" id="dialog-cancel">Cancel</button><button type="submit" class="primary" id="dialog-ok">OK</button></div>
+</form></div>
+<div id="toast"></div>
+</body>
+</html>

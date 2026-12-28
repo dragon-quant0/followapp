@@ -1,0 +1,6 @@
+{
+  "platforms": ["android"],
+  "android": {
+    "modules": ["site.dragonquant0.session.SessionModule"]
+  }
+}
